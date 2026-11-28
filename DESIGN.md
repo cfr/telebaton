@@ -258,6 +258,12 @@ gates and the feedback ledger. Agent sessions remain read-only; the orchestrator
 report only after successful completion, owned work settling, and validation of the required
 sections/completion marker. Original replies, transcripts, usage and completed attempts remain
 available when a review is retried. Provider failures are never silently substituted or retried.
+Report validation records exact missing headings and completion-marker errors in attempt detail,
+status and Telegram notices. A successful reply with all required sections and no completion marker
+gets one automatic correction turn in the same read-only session, retaining its uncorrected reply.
+The correction budget is saved before sending and survives restart/continuation. Other validation
+errors pause immediately; a second incomplete reply cannot cause a correction loop. Stopped,
+aborting and restart-paused reviews never trigger automatic correction.
 Telegram receives deterministic previews extracted from Markdown: campaign overview, range and
 chunk titles, or review summary and finding titles. Detailed evidence and scopes stay in the
 artifacts; no additional model call is needed for a preview. New prompts request a short Summary

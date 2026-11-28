@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import type { Adapter, AgentSession, SessionOptions, TurnResult, TurnState, PendingWork } from '../src/agents/types.ts';
 import { parseProjectConfig, type AgentConfig, type LocalConfig } from '../src/config.ts';
 import { NotificationOutbox } from '../src/notifications.ts';
-import { MaintenanceFlow, parseMaintenanceManifest, maintenanceRange } from '../src/maintenance.ts';
+import { MaintenanceFlow, parseMaintenanceManifest, maintenanceRange, validateMaintenanceReport } from '../src/maintenance.ts';
 import { Store } from '../src/state.ts';
 import { Telebaton } from '../src/telebaton.ts';
 import type { Messenger } from '../src/telegram.ts';
@@ -222,6 +222,11 @@ test('incomplete reports pause the queue and continuation preserves completed ch
         await f.flow.command('R01.01-R01.02 k3');
         const first = readFileSync(join(f.project.logDir, 'R01.01-kimi.md'), 'utf8');
         assert.equal(f.store.state.maintenance?.active?.status, 'incomplete');
+        assert.equal(f.store.state.maintenance?.active?.detail,
+            'missing required sections: ## Coverage, ## Findings, ## Investigations, ## Examined without changes; ' +
+            'missing completion marker: expected final line REVIEW COMPLETE: R01.02');
+        assert.equal(f.calls.length, 2, 'missing report sections must not trigger an automatic correction');
+        assert.match(f.sent.at(-1)!, /missing required sections: ## Coverage, ## Findings/);
         assert.deepEqual(f.store.state.maintenance?.queue?.ids, ['R01.02']);
         assert.equal(f.store.state.maintenance?.queue?.paused, true);
         assert.equal(existsSync(join(f.project.logDir, 'R01.02-kimi.md')), false);
@@ -229,8 +234,135 @@ test('incomplete reports pause the queue and continuation preserves completed ch
         await f.flow.resume();
         assert.equal(f.calls.length, 3);
         assert.equal(f.calls[1].id, f.calls[2].id, 'continuation stays in the interrupted reviewer session');
+        assert.match(f.calls[2].prompt, /missing required sections: ## Coverage, ## Findings/);
         assert.equal(readFileSync(join(f.project.logDir, 'R01.01-kimi.md'), 'utf8'), first);
         assert.equal(f.store.state.maintenance?.queue, undefined);
+    } finally { f.close(); }
+});
+
+test('a missing completion marker gets one correction in the same session and the range continues', async () => {
+    const f = setup();
+    try {
+        const partial = report('R01.01', 'SOURCE_BACKED_FINDING').replace(/\nREVIEW COMPLETE:.*$/, '');
+        f.respond(async (prompt) => {
+            if (prompt.includes('Review R01.02')) return { outcome: 'succeeded', text: report('R01.02') };
+            if (!prompt.includes('Automatic report correction')) return { outcome: 'succeeded', text: partial };
+            assert.equal(new Store(f.stateFile).state.maintenance?.active?.reportCorrectionAttempted, true);
+            assert.match(prompt, /missing completion marker: expected final line REVIEW COMPLETE: R01.01/);
+            assert.match(prompt, /Return the entire report, preserving the existing evidence/);
+            assert.match(prompt, /do not claim completion/);
+            return { outcome: 'succeeded', text: partial + '\nREVIEW COMPLETE: R01.01' };
+        });
+        await f.flow.command('R01.01-R01.02 k3');
+        assert.equal(f.calls.length, 3);
+        assert.equal(f.calls[0].id, f.calls[1].id);
+        assert.notEqual(f.calls[1].id, f.calls[2].id);
+        assert.equal(f.calls[1].options.readOnly, true);
+        assert.equal(f.store.state.maintenance?.queue, undefined);
+        const base = join(f.project.logDir, 'R01.01-kimi-attempt-1');
+        assert.equal(readFileSync(base + '-uncorrected-reply.md', 'utf8'), partial);
+        assert.match(readFileSync(base + '-reply.md', 'utf8'), /SOURCE_BACKED_FINDING[\s\S]*REVIEW COMPLETE: R01.01$/);
+        assert.match(readFileSync(join(f.project.logDir, 'R01.01-kimi.md'), 'utf8'), /SOURCE_BACKED_FINDING/);
+        assert.ok(f.sent.some(text => /Requesting one automatic correction[\s\S]*chunk 1\/2 · 1 remaining/.test(text)));
+    } finally { f.close(); }
+});
+
+test('an unsuccessful correction pauses and its budget survives restart and manual continuation', async () => {
+    const f = setup();
+    try {
+        const partial = report('R01.01').replace(/\nREVIEW COMPLETE:.*$/, '');
+        f.respond(async () => ({ outcome: 'succeeded', text: partial }));
+        await f.flow.command('R01.01-R01.02 k3');
+        assert.equal(f.calls.length, 2);
+        assert.equal(f.store.state.maintenance?.active?.status, 'incomplete');
+        assert.match(f.store.state.maintenance?.active?.detail ?? '', /missing completion marker.*automatic correction already used/);
+        assert.equal(f.store.state.maintenance?.queue?.paused, true);
+        assert.deepEqual(f.store.state.maintenance?.queue?.ids, ['R01.01', 'R01.02']);
+        assert.equal(existsSync(join(f.project.logDir, 'R01.01-kimi.md')), false);
+        const restored = new Store(f.stateFile);
+        const flow = f.makeFlow(restored);
+        await flow.recover();
+        await flow.poll();
+        assert.equal(f.calls.length, 2);
+        await flow.resume();
+        assert.equal(f.calls.length, 3, 'manual continuation must not replenish the automatic correction budget');
+        assert.equal(restored.state.maintenance?.active?.status, 'incomplete');
+        f.respond(async (prompt) => ({ outcome: 'succeeded', text: report(/Review (R\d+\.\d+)/.exec(prompt)![1]) }));
+        await flow.resume();
+        assert.equal(f.calls.length, 5);
+        assert.equal(restored.state.maintenance?.queue, undefined);
+    } finally { f.close(); }
+});
+
+test('wrong and misplaced completion markers are reported precisely without automatic correction', async () => {
+    for (const [text, detail] of [
+        [report('R01.01').replace('REVIEW COMPLETE: R01.01', 'REVIEW COMPLETE: R01.02'),
+            'incorrect completion marker: REVIEW COMPLETE: R01.02; expected REVIEW COMPLETE: R01.01'],
+        [report('R01.01') + '\nMore text after the marker.', 'completion marker must be the final line: REVIEW COMPLETE: R01.01'],
+        [report('R01.01').replace('REVIEW COMPLETE: R01.01', '**REVIEW COMPLETE: R01.01**'),
+            'malformed completion marker: expected final line REVIEW COMPLETE: R01.01'],
+    ]) {
+        const f = setup();
+        try {
+            f.respond(async () => ({ outcome: 'succeeded', text }));
+            await f.flow.command('R01.01 k3');
+            assert.equal(f.calls.length, 1);
+            assert.equal(f.store.state.maintenance?.active?.detail, detail);
+            assert.equal(f.store.state.maintenance?.queue?.paused, true);
+            assert.ok(f.sent.at(-1)!.includes(detail));
+            assert.equal(validateMaintenanceReport(text, 'R01.01'), false);
+        } finally { f.close(); }
+    }
+    assert.equal(validateMaintenanceReport(report('R01.01') + '\n\n', 'R01.01'), true);
+});
+
+test('failed and interrupted turns with report-shaped replies never trigger automatic correction', async () => {
+    for (const outcome of ['failed', 'interrupted'] as const) {
+        const f = setup();
+        try {
+            f.respond(async () => ({ outcome, error: 'provider stopped', text: report('R01.01').replace(/\nREVIEW COMPLETE:.*$/, '') }));
+            await f.flow.command('R01.01 k3');
+            assert.equal(f.calls.length, 1);
+            assert.equal(f.store.state.maintenance?.active?.status, outcome);
+            assert.equal(f.store.state.maintenance?.active?.reportCorrectionAttempted, undefined);
+        } finally { f.close(); }
+    }
+});
+
+test('recovery waits for owned work and leaves a marker-only report paused without an automatic model turn', async () => {
+    const f = setup();
+    try {
+        f.respond(async () => {
+            f.pending([{ kind: 'shell', description: 'owned job still running' }]);
+            return { outcome: 'succeeded', text: report('R01.01').replace(/\nREVIEW COMPLETE:.*$/, '') };
+        });
+        await f.flow.command('R01.01-R01.02 k3');
+        assert.equal(f.store.state.maintenance?.active?.status, 'waiting');
+        assert.equal(f.calls.length, 1);
+        f.pending([]);
+        const restored = new Store(f.stateFile);
+        const flow = f.makeFlow(restored);
+        await flow.recover();
+        assert.equal(f.calls.length, 1);
+        assert.equal(restored.state.maintenance?.active?.status, 'incomplete');
+        assert.match(flow.status(), /missing completion marker.*R01.01/);
+        assert.equal(restored.state.maintenance?.queue?.paused, true);
+    } finally { f.close(); }
+});
+
+test('stopping during the correction notice prevents its model turn and range advancement', async () => {
+    const f = setup();
+    try {
+        f.respond(async () => ({ outcome: 'succeeded', text: report('R01.01').replace(/\nREVIEW COMPLETE:.*$/, '') }));
+        f.chat.send = async text => {
+            f.sent.push(text);
+            if (text.includes('Requesting one automatic correction')) await f.flow.stop();
+        };
+        await f.flow.command('R01.01-R01.02 k3');
+        assert.equal(f.calls.length, 1);
+        assert.equal(f.store.state.maintenance?.active?.status, 'interrupted');
+        assert.equal(f.store.state.maintenance?.queue?.paused, true);
+        assert.deepEqual(f.store.state.maintenance?.queue?.ids, ['R01.01', 'R01.02']);
     } finally { f.close(); }
 });
 

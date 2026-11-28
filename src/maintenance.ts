@@ -39,6 +39,7 @@ interface Attempt {
     status: 'preparing' | 'running' | 'waiting' | 'completed' | 'failed' | 'interrupted' | 'incomplete';
     detail?: string;
     result?: TurnResult;
+    reportCorrectionAttempted?: boolean;
     unsettled?: boolean;
     pendingWorkState?: PendingWorkState;
     artifactBase: string;
@@ -125,10 +126,28 @@ export function maintenanceRange(manifest: MaintenanceManifest, selector: string
     return ids;
 }
 
+function reportValidation(text: string, id: string) {
+    const missing = ['Coverage', 'Findings', 'Investigations', 'Examined without changes'].filter(
+        (heading) => !new RegExp(`^## ${heading}\\s*$`, 'm').test(text),
+    );
+    const issues: string[] = [];
+    if (missing.length) issues.push(`missing required sections: ${missing.map((h) => `## ${h}`).join(', ')}`);
+    const expected = `REVIEW COMPLETE: ${id}`;
+    const lines = text.trimEnd().split(/\r?\n/);
+    const markerMissing = !text.includes('REVIEW COMPLETE:');
+    if (lines.at(-1) !== expected) {
+        if (lines.includes(expected)) issues.push(`completion marker must be the final line: ${expected}`);
+        else {
+            const actual = /^REVIEW COMPLETE:[^\r\n]*$/m.exec(text)?.[0];
+            issues.push(actual ? `incorrect completion marker: ${actual}; expected ${expected}`
+                : `${markerMissing ? 'missing' : 'malformed'} completion marker: expected final line ${expected}`);
+        }
+    }
+    return { issues, markerOnly: !missing.length && markerMissing };
+}
+
 export function validateMaintenanceReport(text: string, id: string): boolean {
-    return ['Coverage', 'Findings', 'Investigations', 'Examined without changes'].every(
-        (heading) => new RegExp(`^## ${heading}\\s*$`, 'm').test(text),
-    ) && text.trimEnd().endsWith(`REVIEW COMPLETE: ${id}`);
+    return reportValidation(text, id).issues.length === 0;
 }
 
 // Owns review artifacts and sessions; never participates in task gates or feedback dispositions.
@@ -520,8 +539,24 @@ export class MaintenanceFlow {
                 }
             }
         } else if (!validateMaintenanceReport(r.text, a.chunk!)) {
+            const validation = reportValidation(r.text, a.chunk!);
             a.status = 'incomplete';
-            a.detail = 'missing report sections or completion marker';
+            a.detail = validation.issues.join('; ');
+            if (validation.markerOnly && !a.reportCorrectionAttempted && !this.stopping && !this.closed &&
+                !this.store.state.abort && !this.state.queue?.paused) {
+                atomicWrite(a.artifactBase + '-uncorrected-reply.md', r.text);
+                // Consume the budget before any await/model call so recovery cannot repeat it.
+                a.reportCorrectionAttempted = true;
+                this.store.save();
+                await this.notify.send(this.withProgress(
+                    `[${a.agent.tag} ${a.chunk}] ${a.detail}. Requesting one automatic correction…`, a), 'maintenance');
+                await this.send(a, `${this.prompt(a)}\n\nAutomatic report correction (one attempt): ${a.detail}. ` +
+                    'Return the entire report, preserving the existing evidence and findings. ' +
+                    'If the assigned review is complete, end with the required exact completion line. ' +
+                    'If scope remains unreviewed, explain the gaps and do not claim completion.');
+                return;
+            }
+            if (a.reportCorrectionAttempted) a.detail += '; automatic correction already used';
         } else {
             const report = `# ${a.chunk} — ${a.agent.tag}\n\nBaseline: ${a.baseline}\nScope SHA-256: ${a.scopeHash}\n` +
                 `Agent: ${a.agent.name}\nHarness: ${a.agent.harness}\nModel: ${a.agent.model}\n` +
@@ -566,7 +601,8 @@ export class MaintenanceFlow {
                 if ((await s.turnState(a.since ?? 0)).running || (await s.pendingWork()).length) throw new Error('maintenance session still owns pending work; /stop maintenance');
             }
             if (this.state.queue) this.state.queue.paused = false;
-            await this.send(a, `${this.prompt(a)}\n\nThe preceding attempt stopped or returned an incomplete report. ` +
+            await this.send(a, `${this.prompt(a)}\n\nThe preceding attempt stopped or returned an incomplete report` +
+                `${a.detail ? ` (${a.detail})` : ''}. ` +
                 `Return the complete artifact now, preserving evidence. ${notes}`);
             if (this.state.active?.status !== 'completed') return;
         } else if (notes) {

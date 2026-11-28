@@ -351,8 +351,17 @@ Reports use configured agent tags, for example `wlog/R01.01-glm54.md` when `glm`
 A tag such as `reviewer` instead produces `R01.01-reviewer.md`.
 Each report records the baseline, scope hash, resolved agent/model and session, coverage, evidence-backed
 findings, investigations and examined areas where no change is justified. No findings is valid;
-missing required sections or the final completion marker is an incomplete review. Full transcripts,
-usage, raw replies and completed reports are retained as `R01.01-<tag>-attempt-N-*` artifacts.
+missing required sections or the final completion marker is an incomplete review. Validation notices
+name missing sections and distinguish missing, malformed, wrong-chunk and misplaced completion markers.
+When only the marker is missing, an otherwise successful review gets one automatic correction turn
+in the same read-only session. The agent must return the whole report and confirm that review is
+complete; Telebaton never appends the marker itself. The original reply is retained as
+`R01.01-<tag>-attempt-N-uncorrected-reply.md`. The correction budget survives restart and manual
+continuation; a fresh `/maintenance retry` attempt gets a new budget. Missing sections, incorrect
+markers and provider failures pause immediately. A failed correction also pauses the range.
+
+Full transcripts, usage, raw replies and completed reports are retained as
+`R01.01-<tag>-attempt-N-*` artifacts.
 Generation artifacts use `R01-init-<tag>-attempt-N-*`. Final report paths are updated only after
 a successful, complete review; failed retries preserve the previous report.
 Telegram shows a short summary and finding IDs/titles, with the saved path in a code span.
@@ -360,7 +369,7 @@ Full evidence, descriptions, coverage and validation proposals stay in the repor
 completion, pause and status messages include the selected range, current position and remaining
 queue; the original selection persists across restart and resume.
 
-Failures and incomplete replies pause the range. `/continue maintenance [notes]` resumes the same
+Failures and remaining incomplete replies pause the range. `/continue maintenance [notes]` resumes the same
 session; `/maintenance` also resumes a saved queue or failed startup. `/stop` pauses and interrupts
 the active review; `/stop maintenance` or `/maintenance stop` targets it explicitly. `/maintenance cancel`
 clears future chunks without interrupting the current one. `/status` and `/maintenance status` show
