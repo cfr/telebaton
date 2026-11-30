@@ -44,7 +44,7 @@ const help = `/next [agent] [id] - start the next PLAN item (or a given one)
 /fix [notes] - reviewer applies fixes and commits
 /feedback [agent] - run a feedback check of the current task now (one more round)
 /skip - skip the current feedback step, then continue or finish
-/continue [role] [notes] - resume a stopped turn, including /continue maintenance
+/continue [role] [notes] - resume the latest activity; an explicit role overrides the target
 /gate - run the gate on the current session's commits now, then continue as after a turn
 /recover - resume a saved successful gate and retry pending notifications
 /todo [id] - list PLAN.md "Next" items (or show one in full)
@@ -979,20 +979,37 @@ export class Telebaton {
         await this.turn('review', fill(this.project.prompts.review, this.vars()), `reviewing ${task.id}`);
     }
 
+    private continuationTarget(): State['continueTarget'] {
+        const target = this.state.continueTarget;
+        const maintenance = this.state.maintenance;
+        if (target === 'maintenance' && (maintenance?.active || maintenance?.queue)) return target;
+        if (target && target !== 'maintenance' && this.state.sessions[target]) return target;
+        // Older state has no recorded target. Prefer unfinished maintenance over stale task focus.
+        if (!target && (maintenance?.queue || (maintenance?.active && maintenance.active.status !== 'completed'))) return 'maintenance';
+        return this.state.focus;
+    }
+
     private async continueTurn(args: string) {
-        if (/^maintenance(?:\s|$)/.test(args.trim())) {
+        const words = args.trim().split(/\s+/).filter(Boolean);
+        const target = words[0] && [...roles, 'maintenance', 'chat'].includes(words[0])
+            ? words.shift() as NonNullable<State['continueTarget']> : this.continuationTarget();
+        const notes = words.join(' ');
+        if (target === 'maintenance') {
             this.reload();
-            await this.runMaintenance(() => this.maintenance.resume(args.trim().replace(/^maintenance\s*/, '')));
+            await this.runMaintenance(() => this.maintenance.resume(notes));
             return;
         }
-        const words = args.trim().split(/\s+/).filter(Boolean);
-        const role = words[0] && roles.includes(words[0]) ? (words.shift() as Role) : this.state.focus;
+        if (target === 'chat') {
+            if (!this.state.sessions.chat) { await this.notifications.send('no chat session'); return; }
+            await this.chatTurn(this.project.prompts.continue + (notes ? `\n\n${notes}` : ''));
+            return;
+        }
+        const role = target;
         if (role !== 'plan') this.requireIdleFlow();
         if (!role || !this.state.sessions[role]) {
             await this.notifications.send(role ? `no ${role} session` : 'no session to continue');
             return;
         }
-        const notes = words.join(' ');
         const text = this.project.prompts.continue + (notes ? `\n\n${notes}` : '');
         this.state.focus = role;
         await this.turn(role, text, 'continuing');
@@ -1281,6 +1298,8 @@ export class Telebaton {
         try {
             const p = this.prefix('chat');
             await this.notifications.send(`${p} thinking…`, 'chat');
+            this.state.continueTarget = 'chat';
+            this.store.save();
             const r = await this.session('chat').send(text);
             await this.exportLog('chat').catch((e: Error) => this.notifications.send(`log export failed: ${e.message}`));
             if (r.text) {
@@ -1511,6 +1530,7 @@ export class Telebaton {
         if (ref && (turn || ref.turn)) {
             ref.turn = turn;
             if (turn) {
+                this.state.continueTarget = role;
                 ref.failureNotice = undefined;
                 if (role !== 'plan') this.state.gateContinuation = undefined;
             }
@@ -2465,6 +2485,7 @@ export class Telebaton {
             this.state.archivedSessions ??= [];
             this.state.archivedSessions.push({ task: this.state.task!.id, role,
                 ref: { ...old, swapRequested: undefined, workWait: undefined, turn: undefined }, to: target, at: new Date().toISOString() });
+            this.state.continueTarget = role;
             this.store.save();
             swapped = true;
             await this.notifications.send(`${role}: ${ref.originalAgent} -> ${target}. Handoff prepared; /continue ${role} to resume. Defaults unchanged.`);
@@ -2503,6 +2524,7 @@ export class Telebaton {
             `task: ${escapeHtml(s.task?.id ?? '-')}`,
             `running: ${escapeHtml(this.runningTask() ?? 'nothing')}${this.planBusy ? ' (plan answering)' : ''}${this.chat.pendingQuestions() ? ` (${this.chat.pendingQuestions()} question(s) waiting)` : ''}`,
             `focus: ${s.focus ?? '-'}${this.chatBusy ? ' (chat answering)' : ''}`,
+            `continue: ${this.continuationTarget() ?? '-'}`,
             ...(s.maintenance ? [escapeHtml(this.maintenance.status())] : []),
             ...(s.abort ? [`abort: ${s.abort.target}, ${s.abort.phase}${s.abort.detail ? ` — ${escapeHtml(s.abort.detail)}` : ''}; /abort to retry`] : []),
             ...(s.taskQueue ? [`task queue${s.taskQueue.paused ? ' (paused)' : ''}: ${escapeHtml(s.taskQueue.ids.join(', ') || 'last task in progress')}`] : []),

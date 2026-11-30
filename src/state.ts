@@ -61,6 +61,7 @@ export interface State {
     taskQueue?: { ids: string[]; agent?: string; paused?: boolean; current?: string };
     archivedSessions?: { task: string; role: Role; ref: SessionRef; to: string; at: string }[];
     focus?: Role;
+    continueTarget?: SessionRole | 'maintenance';
     sessions: Partial<Record<SessionRole, SessionRef>>;
     lastGate?: GateRecord;
     gateContinuation?: {

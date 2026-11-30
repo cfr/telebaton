@@ -164,7 +164,10 @@ Unrelated programming errors still propagate.
   config; arguments are told apart by shape (an id starts with digits)
 - `/review [agent] [id]`, `/fix [notes]`, `/feedback [agent]`: as above, for the current task
   (`/review <id>` also takes a task done outside Telebaton)
-- `/continue [role] [notes]`: resume a turn that stopped early (an error, `/stop`, a restart)
+- `/continue [role] [notes]`: resume the latest activity (including maintenance and chat), or
+  explicitly select a role. `state.continueTarget` records session-turn starts independently of
+  task focus and survives restarts; status/log inspection does not change it. Older state without
+  a target prefers unfinished maintenance, then falls back to task focus.
 - `/skip`: interrupt and skip the current feedback step, then run the next checker or final
   review once pending work settles. The request survives restarts; completed skips are recorded
   in state and subsequent checker prompts. It cannot bypass implementation, pending repair

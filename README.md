@@ -202,7 +202,7 @@ literal `\n` sequences in quoted `-m` arguments. Earlier commits are not rewritt
 | `/fix [notes]` | Apply review fixes in the reviewer session. |
 | `/feedback [agent]` | Run another feedback check. |
 | `/skip` | Skip the current feedback checker, then continue or finish if automatic review is disabled. |
-| `/continue [role] [notes]` | Resume a stopped turn or complete a pending report. |
+| `/continue [role] [notes]` | Resume the latest activity, or an explicitly selected role. |
 | `/gate` | Verify the focused implementation/review session's commits and continue the flow. |
 | `/recover` | Resume a saved successful-gate transition and retry pending notifications. |
 | `/todo [id]` | List Next items or show one in full, without an agent. |
@@ -233,7 +233,11 @@ literal `\n` sequences in quoted `-m` arguments. Earlier commits are not rewritt
 | `/diff [hash]` | Send the current task's committed diff, or a single commit's patch. |
 | `/help` | Show commands, including configured project commands. |
 
-Roles accepted by `/continue` are `implement`, `feedback`, `review`, `plan`, and `maintenance`;
+With no role, `/continue` resumes the latest implementation, feedback, review, planning, chat or
+maintenance activity. The target is saved across restarts and shown as `continue` in `/status`.
+Optional notes go to that target; an explicit role overrides it.
+
+Roles accepted by `/continue` are `implement`, `feedback`, `review`, `plan`, `chat`, and `maintenance`;
 `/summary` accepts `implement`, `feedback`, `review`, `plan`, and `chat`. Plain text goes to the
 focused task session. Reply to an agent's Telegram message to reach that session directly.
 Markdown replies are rendered as Telegram HTML, with plain-text

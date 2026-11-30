@@ -167,6 +167,29 @@ feedback_fix="Custom repair prompt: {findings}"
         records: new FindingStore(join(dir, 'state', 'findings')) };
 }
 
+test('bare /continue uses the latest activity independently of task focus and explicit roles override it', async () => {
+    const f = setup([], { review: '', feedback: [] });
+    try {
+        f.store.state.focus = 'implement';
+        f.setImplementationCommits(false);
+        f.setImplementationOutcome('failed');
+        await f.commands.get('continue')!('');
+        assert.equal(f.prompts[0].agent, 'kimi', 'old state without a target falls back to task focus');
+        assert.equal(f.store.state.continueTarget, 'implement');
+        f.h.busy = 'implement';
+        await f.commands.get('plan')!('sol Discuss ownership');
+        f.h.busy = null;
+        assert.equal(f.store.state.focus, 'implement', 'side planning does not redirect plain text from the task');
+        assert.equal(f.store.state.continueTarget, 'plan');
+        await f.commands.get('continue')!('');
+        assert.equal(f.prompts.at(-1)!.agent, 'sol');
+        await f.commands.get('continue')!('implement Finish the current task');
+        assert.equal(f.prompts.at(-1)!.agent, 'kimi');
+        assert.match(f.prompts.at(-1)!.text, /Finish the current task/);
+        assert.equal(f.store.state.continueTarget, 'implement');
+    } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
 test('disabled automatic review completes after the gate and explicit manual review still works', async () => {
     const f = setup([], { review: '', feedback: [] });
     try {

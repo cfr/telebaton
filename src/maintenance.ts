@@ -308,6 +308,7 @@ export class MaintenanceFlow {
         // Validate the entire selection before freezing or creating any sessions.
         this.stopping = false;
         this.state.queue = savedQueue?.ids.length ? { ...savedQueue, paused: false } : { campaign, ids: remaining, selected: ids, agent, paused: false };
+        this.store.state.continueTarget = 'maintenance';
         c.manifest ??= document;
         c.scopeHash ??= hash(document);
         c.baseline ??= (await git(this.project().root, 'rev-parse', 'HEAD')).trim();
@@ -435,6 +436,7 @@ export class MaintenanceFlow {
 
     private async send(a: Attempt, prompt: string) {
         this.sending = true;
+        this.store.state.continueTarget = 'maintenance';
         a.status = 'preparing';
         a.detail = undefined;
         a.result = undefined;

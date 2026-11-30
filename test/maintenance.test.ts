@@ -723,6 +723,109 @@ test('Telegram handlers share the task busy lock, route campaign replies, and su
     } finally { await bot.shutdown(); f.close(); }
 });
 
+test('bare /continue resumes the latest maintenance session and queue across restart despite stale planning focus', async () => {
+    const f = setup();
+    const bot = new Telebaton(f.local, f.store, f.chat);
+    (bot as unknown as { adapters: typeof f.adapters }).adapters = f.adapters;
+    let restarted: Telebaton | undefined;
+    try {
+        await f.commands.get('plan')!('sol Discuss cleanup');
+        const plan = JSON.parse(JSON.stringify(f.store.state.sessions.plan));
+        assert.equal(f.store.state.focus, 'plan');
+        f.respond(async () => ({ outcome: 'failed', error: 'quota exceeded', text: '' }));
+        await f.commands.get('maintenance')!('R01.01-R01.02 k3');
+        const session = f.store.state.maintenance?.active?.session;
+        assert.equal(f.store.state.continueTarget, 'maintenance');
+        assert.equal(f.store.state.focus, 'plan');
+        await bot.shutdown();
+        const store = new Store(f.stateFile);
+        restarted = new Telebaton(f.local, store, f.chat);
+        (restarted as unknown as { adapters: typeof f.adapters }).adapters = f.adapters;
+        await restarted.announce();
+        assert.equal(f.calls.length, 2, 'restart must not send a continuation automatically');
+        f.respond(async prompt => ({ outcome: 'succeeded', text: report(/Review (R\d+\.\d+)/.exec(prompt)![1]) }));
+        await f.commands.get('continue')!('');
+        assert.equal(f.calls.length, 4);
+        assert.equal(f.calls[2].id, session);
+        assert.match(f.calls[2].prompt, /Review R01.01/);
+        assert.match(f.calls[3].prompt, /Review R01.02/);
+        assert.equal(store.state.maintenance?.queue, undefined);
+        assert.equal(store.state.focus, 'plan');
+        assert.deepEqual(store.state.sessions.plan, plan);
+    } finally { await bot.shutdown(); await restarted?.shutdown(); f.close(); }
+});
+
+test('explicit /continue targets override the latest activity and notes follow the new target', async () => {
+    const f = setup();
+    const bot = new Telebaton(f.local, f.store, f.chat);
+    (bot as unknown as { adapters: typeof f.adapters }).adapters = f.adapters;
+    try {
+        await f.commands.get('plan')!('sol Discuss cleanup');
+        f.respond(async () => ({ outcome: 'failed', error: 'quota exceeded', text: '' }));
+        await f.commands.get('maintenance')!('R01.01 k3');
+        const maintenance = f.store.state.maintenance?.active?.session;
+        f.respond(async prompt => ({ outcome: 'succeeded', text: prompt.includes('Review R01.01') ? report('R01.01') : 'Planning reply' }));
+        await f.commands.get('continue')!('plan Discuss ownership');
+        assert.match(f.calls[2].prompt, /Discuss ownership/);
+        assert.equal(f.calls[2].id, f.store.state.sessions.plan?.id);
+        assert.equal(f.store.state.continueTarget, 'plan');
+        await f.commands.get('maintenance')!('status');
+        await f.commands.get('status')!('');
+        assert.match(f.sent.at(-1)!, /continue: plan/);
+        assert.equal(f.store.state.continueTarget, 'plan', 'status inspection must not change the continuation target');
+        await f.commands.get('continue')!('Consider callers too');
+        assert.equal(f.calls[3].id, f.calls[2].id);
+        assert.match(f.calls[3].prompt, /Consider callers too/);
+        await f.commands.get('continue')!('maintenance Preserve evidence');
+        assert.equal(f.calls[4].id, maintenance);
+        assert.match(f.calls[4].prompt, /Preserve evidence/);
+        assert.equal(f.store.state.continueTarget, 'maintenance');
+        assert.equal(f.store.state.maintenance?.active?.status, 'completed');
+    } finally { await bot.shutdown(); f.close(); }
+});
+
+test('legacy state with no continuation target resumes unfinished maintenance before old planning focus', async () => {
+    const f = setup();
+    const bot = new Telebaton(f.local, f.store, f.chat);
+    (bot as unknown as { adapters: typeof f.adapters }).adapters = f.adapters;
+    try {
+        await f.commands.get('plan')!('sol Discuss cleanup');
+        f.respond(async () => ({ outcome: 'failed', error: 'quota exceeded', text: '' }));
+        await f.commands.get('maintenance')!('R01.01 k3');
+        delete f.store.state.continueTarget;
+        f.store.save();
+        f.respond(async () => ({ outcome: 'succeeded', text: report('R01.01') }));
+        await f.commands.get('continue')!('');
+        assert.equal(f.calls.length, 3);
+        assert.equal(f.calls[2].agent.name, 'k3');
+        assert.equal(f.store.state.maintenance?.active?.status, 'completed');
+    } finally { await bot.shutdown(); f.close(); }
+});
+
+test('bare /continue follows chat without changing task focus and falls back after chat is closed', async () => {
+    const f = setup();
+    const bot = new Telebaton(f.local, f.store, f.chat);
+    (bot as unknown as { adapters: typeof f.adapters }).adapters = f.adapters;
+    try {
+        await f.commands.get('plan')!('sol Discuss cleanup');
+        await f.commands.get('chat')!('sol Explain ownership');
+        const chat = f.store.state.sessions.chat?.id;
+        assert.equal(f.store.state.continueTarget, 'chat');
+        assert.equal(f.store.state.focus, 'plan');
+        await f.commands.get('continue')!('');
+        assert.equal(f.calls[2].id, chat);
+        await f.commands.get('continue')!('plan Back to planning');
+        assert.equal(f.store.state.continueTarget, 'plan');
+        await f.commands.get('continue')!('chat More detail');
+        assert.equal(f.calls[4].id, chat);
+        assert.match(f.calls[4].prompt, /More detail/);
+        await f.commands.get('chat')!('stop');
+        await f.commands.get('continue')!('');
+        assert.equal(f.calls[5].id, f.store.state.sessions.plan?.id);
+        assert.equal(f.store.state.continueTarget, 'plan');
+    } finally { await bot.shutdown(); f.close(); }
+});
+
 test('a paused maintenance queue does not divert stop away from a running task', async () => {
     const f = setup();
     const bot = new Telebaton(f.local, f.store, f.chat);
