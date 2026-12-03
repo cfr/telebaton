@@ -13,6 +13,28 @@ const options: SessionOptions = {
 };
 const model = { providerID: 'deepseek', id: 'deepseek-flash', variants: [{ id: 'high' }] };
 
+test('OpenCode sends the owned temporary directory contract to its separate service', async () => {
+    const adapter = new OpencodeAdapter('http://unused');
+    Object.assign(adapter, { ensureEvents() {}, waitForEnd: async () => ({ outcome: 'succeeded' }) });
+    let submitted = '';
+    adapter.api = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+        if (method === 'POST' && path.endsWith('/prompt')) {
+            submitted = (body as { text: string }).text;
+            return { data: { id: 'msg_1' } } as T;
+        }
+        assert.match(path, /\/message\?/);
+        return { data: [{ id: 'msg_2', type: 'assistant', content: [{ type: 'text', text: 'Done' }] }] } as T;
+    };
+    const session = adapter.resume(agent, 'session', options);
+    Object.assign(session, { work: { preparePrompt: async (text: string) => ({ text, failures: [] }), promptDelivered() {} } });
+    session.setTempDirectory!('/tmp/owned-task');
+    assert.equal((await session.send('Implement task')).outcome, 'succeeded');
+    assert.match(submitted, /Implement task/);
+    assert.match(submitted, /export TMPDIR='\/tmp\/owned-task'/);
+    assert.match(submitted, /copied builds, probes, captures and browser profiles/);
+    assert.match(submitted, /Telebaton removes it after the task finishes/);
+});
+
 test('session creation waits for a configured model to appear in a partial catalog', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const adapter = new OpencodeAdapter('http://unused');

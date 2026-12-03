@@ -12,8 +12,11 @@ import type { AgentConfig, LocalConfig, ProjectCommand } from '../src/config.ts'
 import type { Adapter, AgentSession, SessionOptions, TurnResult } from '../src/agents/types.ts';
 import type { Messenger } from '../src/telegram.ts';
 import type { NotificationOutbox } from '../src/notifications.ts';
+import { TaskTemps } from '../src/task-temp.ts';
 
 interface Harness {
+    prepareTaskTemp(role: 'implement' | 'feedback' | 'review'): string | undefined;
+    cleanupTaskTemps(): Promise<void>;
     notifications: NotificationOutbox;
     adapters: Record<AgentConfig['harness'], Adapter>;
     limits: { read(agents: Iterable<AgentConfig>): Promise<string> };
@@ -206,6 +209,75 @@ test('disabled automatic review completes after the gate and explicit manual rev
         assert.equal(f.store.state.taskComplete, false);
         assert.equal(f.records.read('0170-task').findings.length, 1);
     } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test('implementation and feedback share tracked temp files until the task completes, then cleanup removes only scratch', async () => {
+    const f = setup([feedback([])], { review: '', feedback: ['ds'] });
+    const temps = new TaskTemps(f.store, f.local.stateFile);
+    try {
+        const directory = f.h.prepareTaskTemp('implement')!;
+        const id = f.store.state.sessions.implement!.tempId!;
+        writeFileSync(join(directory, 'compiled-probe'), 'large temporary artifact');
+        const durable = join(f.dir, 'durable-report.md');
+        writeFileSync(durable, 'evidence retained');
+        await f.h.stop();
+        assert.equal(existsSync(join(directory, 'compiled-probe')), true);
+        assert.equal(new Store(f.local.stateFile).state.sessions.implement?.tempId, id);
+        await f.h.afterImplementGate();
+        assert.equal(f.store.state.taskComplete, true);
+        assert.equal(f.store.state.sessions.feedback?.tempId, id);
+        assert.equal(f.store.state.taskTemps![id].owners.length, 2);
+        assert.equal(f.store.state.taskTemps![id].cleaned, true);
+        assert.equal(existsSync(directory), false);
+        assert.equal(readFileSync(durable, 'utf8'), 'evidence retained');
+        assert.ok(existsSync(f.store.state.sessions.feedback!.logFile!));
+    } finally { await f.h.shutdown(); rmSync(temps.root, { recursive: true, force: true }); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test('temporary cleanup waits for owned jobs and registered worktrees before removing a completed task directory', async () => {
+    const f = setup([], { review: '', feedback: [] });
+    const temps = new TaskTemps(f.store, f.local.stateFile);
+    try {
+        const directory = f.h.prepareTaskTemp('implement')!;
+        const id = f.store.state.sessions.implement!.tempId!;
+        let pending = true;
+        f.h.live.get('implement')!.pendingWork = async () => pending ? [{ kind: 'shell', description: 'still building' }] : [];
+        temps.finish('0170-task');
+        await f.h.cleanupTaskTemps();
+        assert.match(f.store.state.taskTemps![id].blocker!, /still owns work/);
+        assert.equal(existsSync(directory), true);
+        pending = false;
+        const worktree = join(directory, 'reference');
+        f.git('worktree', 'add', '--detach', worktree, 'HEAD');
+        await f.h.cleanupTaskTemps();
+        assert.match(f.store.state.taskTemps![id].blocker!, /registered Git worktree/);
+        assert.equal(existsSync(worktree), true);
+        f.git('worktree', 'remove', '--force', worktree);
+        await f.h.cleanupTaskTemps();
+        assert.equal(f.store.state.taskTemps![id].cleaned, true);
+        assert.equal(existsSync(directory), false);
+    } finally { await f.h.shutdown(); rmSync(temps.root, { recursive: true, force: true }); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test('restart cleans a finished task saved before cleanup without sending another model turn', async () => {
+    const f = setup([], { review: '', feedback: [] });
+    const temps = new TaskTemps(f.store, f.local.stateFile);
+    let restored: Harness | undefined;
+    try {
+        const directory = f.h.prepareTaskTemp('implement')!;
+        writeFileSync(join(directory, 'probe'), 'discard after completion');
+        f.store.state.taskComplete = true;
+        f.store.save();
+        await f.h.shutdown();
+        const store = new Store(f.local.stateFile);
+        restored = new Telebaton(f.local, store, f.chat) as unknown as Harness;
+        restored.adapters = { codex: f.adapter, opencode: f.adapter, claude: f.adapter };
+        restored.live.set('implement', f.sessions.get(store.state.sessions.implement!.id)!);
+        await restored.announce();
+        assert.equal(existsSync(directory), false);
+        assert.equal(f.prompts.length, 0);
+        assert.equal(store.state.taskTemps![store.state.sessions.implement!.tempId!].cleaned, true);
+    } finally { await f.h.shutdown(); await restored?.shutdown(); rmSync(temps.root, { recursive: true, force: true }); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
 function queuedPlan(f: ReturnType<typeof setup>) {

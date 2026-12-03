@@ -5,6 +5,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Jobs, logTail } from '../src/jobs.ts';
+import { temporaryEnvironment } from '../src/task-temp.ts';
+
+test('gate jobs pass task temporary variables to child processes without changing the host environment', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'telebaton-jobs-temp-'));
+    const jobs = new Jobs(dir);
+    const before = process.env.TMPDIR;
+    try {
+        const result = await jobs.run('gate', 'printf "%s\\n" "$TMPDIR" "$TMP" "$TEMP"', dir, temporaryEnvironment(dir));
+        assert.equal(result.code, 0);
+        assert.equal(logTail(result.log, 3), [dir, dir, dir].join('\n'));
+        assert.equal(process.env.TMPDIR, before);
+    } finally { await jobs.stopAll(); rmSync(dir, { recursive: true, force: true }); }
+});
 
 test('one-shot runs to a log, background jobs stop with their children', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'telebaton-jobs-'));

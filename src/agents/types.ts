@@ -50,6 +50,7 @@ export interface PendingWorkState {
 }
 
 export interface SessionOptions {
+    tempDir?: string;
     title: string;
     cwd: string;
     asker: Asker;
@@ -59,6 +60,7 @@ export interface SessionOptions {
 }
 
 export interface AgentSession {
+    setTempDirectory?(directory: string): void;
     readonly id: string;
     readonly agent: AgentConfig;
     send(text: string): Promise<TurnResult>;

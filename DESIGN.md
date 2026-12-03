@@ -241,6 +241,27 @@ session IDs to interrupt unexpected resumes; canonical findings are cleared for 
 Maintenance abort stops and discards its current session/queue. Its source snapshot, campaign and
 successful reports remain available. No implementation rollback runs in that path.
 
+## Task temporary files
+
+`TaskTemps` allocates a unique directory per implementation task under the system temporary
+directory, namespaced by the state-file path. `state.taskTemps` records directory identity, task,
+session owners, completion and cleanup blockers; session refs retain their directory ID across
+restart and handoff. All implementation/feedback/review sessions and gates share that directory.
+Codex/Claude subprocess environments and gate jobs receive task-local temporary variables. OpenCode
+is a separate service, so every managed prompt includes the shell exports and placement contract.
+
+Successful workflow completion marks the directory eligible before queue advancement. Abort marks
+it eligible only after its work barrier, rollback and session disposal complete. Paused/failed tasks
+remain ineligible. Cleanup rechecks provider turn/owned-work status, gate ownership, registered
+worktrees, directory device/inode and Linux process references before removing only the owned tree.
+Unknown status, unavailable process inspection and replacement/symlink paths retain files. The
+normal work watcher retries deferred cleanup, deduplicating blocker notices. A continuation can
+reactivate a cleaned directory; cleanup rechecks completion after awaited status queries to avoid
+deleting reopened work. Recovery handles a crash between task completion and cleanup.
+
+Temporary artifacts are disposable; durable evidence belongs in task replies/logs. Historical
+shared `/tmp` paths and unrelated files are never inferred from filesystem snapshot differences.
+
 ## Maintenance discovery
 
 `MaintenanceFlow` owns one read-only campaign-generation/review session at a time, sharing the

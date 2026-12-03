@@ -11,6 +11,26 @@ import { parseProjectConfig } from '../src/config.ts';
 const agent = { name: 'codex', harness: 'codex' as const, model: 'test-model', tag: 'codex', effort: 'high' };
 const asker = { permission: async () => 'reject' as const, question: async () => '' };
 
+test('Codex uses the owned task temp directory in both subprocess environment and saved prompt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'telebaton-codex-temp-'));
+    const scratch = mkdtempSync(join(dir, 'scratch-'));
+    const executable = join(dir, 'fake-codex');
+    const adapter = new CodexAdapter(join(dir, 'sessions'), executable);
+    try {
+        writeFileSync(executable, `#!/bin/sh
+printf '%s\\n' "$TMPDIR" "$TMP" "$TEMP" > temp-env.txt
+cat > prompt.txt
+printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}' '{"type":"turn.completed","usage":{}}'
+`, { mode: 0o700 });
+        const session = await adapter.create(agent, { title: 'Test', cwd: dir, asker });
+        session.setTempDirectory!(scratch);
+        assert.equal((await session.send('Implement')).outcome, 'succeeded');
+        assert.deepEqual(readFileSync(join(dir, 'temp-env.txt'), 'utf8').trimEnd().split('\n'), [scratch, scratch, scratch]);
+        assert.match(readFileSync(join(dir, 'prompt.txt'), 'utf8'), /Task temporary files/);
+        assert.ok(readFileSync(join(dir, 'prompt.txt'), 'utf8').includes(scratch));
+    } finally { await adapter.shutdown(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('Codex persists thread, resumes, exports tools and usage, and changes sandbox', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'telebaton-codex-'));
     try {

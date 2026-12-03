@@ -7,8 +7,10 @@ import type { Notification } from './notifications.ts';
 import type { MaintenanceState } from './maintenance.ts';
 import type { TaskCheckpoint } from './abort.ts';
 import type { AgentConfig } from './config.ts';
+import type { TaskTemp } from './task-temp.ts';
 
 export interface SessionRef {
+    tempId?: string;
     agent: string;
     model?: string;
     id: string;
@@ -52,6 +54,7 @@ export interface GateRecord {
 }
 
 export interface State {
+    taskTemps?: Record<string, TaskTemp>;
     maintenance?: MaintenanceState;
     taskCheckpoint?: TaskCheckpoint;
     abort?: { target: 'task' | 'maintenance'; task?: string; phase: 'stopping' | 'resetting' | 'discarding'; backupRef?: string; archiveDir?: string; head?: string; detail?: string };

@@ -33,6 +33,7 @@ import { AgentLimits } from './limits.ts';
 import { NotificationOutbox } from './notifications.ts';
 import { MaintenanceFlow } from './maintenance.ts';
 import { backUpTaskAbort, captureTaskCheckpoint, recordTaskCommits, restoreTaskCheckpoint, validateTaskRollback } from './abort.ts';
+import { TaskTemps, temporaryEnvironment } from './task-temp.ts';
 
 type Busy = Role | 'gate' | `/${string}` | null;
 
@@ -106,10 +107,13 @@ export class Telebaton {
     private maintenance: MaintenanceFlow;
     private abortBusy = false;
     private abortRequestBusy = false;
+    private temps: TaskTemps;
+    private cleaningTemps = false;
 
     constructor(local: LocalConfig, store: Store, chat: Messenger) {
         this.local = local;
         this.store = store;
+        this.temps = new TaskTemps(store, local.stateFile);
         this.chat = chat;
         this.notifications = new NotificationOutbox(store, chat);
         this.project = loadProjectConfig(local.project);
@@ -356,11 +360,16 @@ export class Telebaton {
             cwd: this.project.root,
             asker: this.asker(role),
             readOnly: role === 'chat',
+            tempDir: ref.tempId ? this.temps.directory(ref.tempId) : undefined,
             pendingWorkState: this.state.sessions[role]?.pendingWorkState,
             savePendingWork: (id, state) => {
                 const current = this.state.sessions[role];
                 if (current?.id !== id) return;
                 current.pendingWorkState = state;
+                if (current.tempId) {
+                    const owner = this.state.taskTemps?.[current.tempId]?.owners.find(o => o.id === id);
+                    if (owner) owner.pendingWorkState = state;
+                }
                 this.store.save();
             },
         });
@@ -379,6 +388,10 @@ export class Telebaton {
                 const current = this.state.sessions[role];
                 if (current?.id !== id) return;
                 current.pendingWorkState = state;
+                if (current.tempId) {
+                    const owner = this.state.taskTemps?.[current.tempId]?.owners.find(o => o.id === id);
+                    if (owner) owner.pendingWorkState = state;
+                }
                 this.store.save();
             },
         });
@@ -396,7 +409,51 @@ export class Telebaton {
             title,
             startSha,
         };
+        this.prepareTaskTemp(role);
         this.store.save();
+    }
+
+    private prepareTaskTemp(role: SessionRole): string | undefined {
+        const ref = this.state.sessions[role];
+        if (role === 'chat' || role === 'plan' || !this.state.task || !ref) return;
+        ref.tempId ??= Object.entries(this.state.taskTemps ?? {}).find(([, r]) =>
+            r.task === this.state.task!.id && !r.finished)?.[0] ?? this.temps.allocate(this.state.task.id);
+        const directory = this.temps.activate(ref.tempId);
+        this.temps.attach(ref.tempId, { id: ref.id, agent: this.agent(ref.agent), title: ref.title,
+            cwd: this.project.root, pendingWorkState: ref.pendingWorkState });
+        this.session(role).setTempDirectory?.(directory);
+        return directory;
+    }
+
+    private async cleanupTaskTemps() {
+        if (this.cleaningTemps || this.shuttingDown || !this.temps.pending) return;
+        this.cleaningTemps = true;
+        try {
+            const notices = await this.temps.clean(async (record, directory) => {
+                if (this.jobs.get('_gate')) return 'verification gate still owns work';
+                const worktrees = await git(this.project.root, 'worktree', 'list', '--porcelain');
+                if (worktrees.split('\n').some(line => line.startsWith('worktree ') &&
+                    (line.slice(9) === directory || line.slice(9).startsWith(directory + sep)))) return 'registered Git worktree needs removal first';
+                for (const owner of record.owners) {
+                    const current = Object.entries(this.state.sessions).find(([, r]) => r?.id === owner.id);
+                    if (current?.[1]?.turn || current?.[1]?.workWait) return `${owner.title} still owns work`;
+                    const session = current ? this.session(current[0] as SessionRole) :
+                        this.adapters[owner.agent.harness].resume(owner.agent, owner.id, { title: owner.title, cwd: owner.cwd,
+                            readOnly: true, asker: { permission: async () => 'reject', question: async () => '' }, pendingWorkState: owner.pendingWorkState });
+                    if ((await session.turnState(0)).running ||
+                        (await session.pendingWork()).some(w => w.kind !== 'subagent' || !w.terminal)) return `${owner.title} still owns work`;
+                }
+            });
+            for (const notice of notices) {
+                if (this.shuttingDown) break;
+                await this.notifications.sendMarkdown('[cleanup]', notice.blocker
+                    ? `Temporary cleanup deferred for ${notice.task}: ${notice.blocker}. Retained: \`${notice.directory}\``
+                    : `Temporary files cleared for ${notice.task}`);
+            }
+        } finally {
+            this.cleaningTemps = false;
+            if (this.temps.pending && !this.shuttingDown) this.watchWork();
+        }
     }
 
     private waitingRole(): Role | undefined {
@@ -565,6 +622,8 @@ export class Telebaton {
     }
 
     private async advanceQueue() {
+        if (this.state.taskComplete && this.state.task) this.temps.finish(this.state.task.id);
+        await this.cleanupTaskTemps();
         if (this.advancingQueue || this.shuttingDown || this.recoveringWork || this.state.abort) return;
         this.advancingQueue = true;
         try {
@@ -1362,6 +1421,7 @@ export class Telebaton {
                     this.store.save();
                 }
                 this.markTurn(role, { since: Date.now(), doing, gateAttempt });
+                this.prepareTaskTemp(role);
                 r = await this.session(role).send(text);
                 if (handoff) { this.state.sessions[role]!.handoff = undefined; this.store.save(); }
                 settled = await this.settle(role, r);
@@ -1735,7 +1795,9 @@ export class Telebaton {
     }
 
     private async drainWork() {
-        if (this.drainingWork || this.recoveringWork || this.busy || this.planBusy || this.stoppingWork) return;
+        if (this.drainingWork || this.cleaningTemps || this.recoveringWork || this.busy || this.planBusy || this.stoppingWork || this.shuttingDown) return;
+        await this.cleanupTaskTemps();
+        if (this.drainingWork || this.recoveringWork || this.busy || this.planBusy || this.stoppingWork || this.shuttingDown) return;
         if (this.state.abort) { await this.finishAbort(); return; }
         if (this.maintenance.pending) {
             await this.runMaintenance(() => this.maintenance.poll());
@@ -1743,6 +1805,7 @@ export class Telebaton {
         }
         const role = this.waitingRole();
         if (!role) {
+            if (this.temps.pending) return;
             if (this.workPoll) clearInterval(this.workPoll);
             this.workPoll = undefined;
             return;
@@ -1892,10 +1955,11 @@ export class Telebaton {
         this.claim('gate');
         let g: repo.GateResult;
         try {
+            const tempDir = this.prepareTaskTemp(role);
             await this.notifications.send(`gate: running ${this.project.gate.map((s) => s.name).join(' + ')}…`);
             g = await repo.runGate(root, this.project.gate, async (cmd) => {
                 if (this.state.abort) return { code: 130, output: 'Task aborted before gate step' };
-                const result = await this.jobs.run('_gate', cmd, root);
+                const result = await this.jobs.run('_gate', cmd, root, temporaryEnvironment(tempDir));
                 return { code: result.code, output: readLog(result.log) };
             });
         } finally {
@@ -2264,6 +2328,12 @@ export class Telebaton {
             if (abort.target === 'maintenance') await this.maintenance.discardAborted();
             else {
                 for (const { role, ref } of this.taskAbortSessions()) await this.abortSession(role, ref).discard?.();
+                if (abort.task) {
+                    this.temps.finish(abort.task);
+                    for (const record of Object.values(this.state.taskTemps ?? {})) {
+                        if (record.task === abort.task) record.owners = []; // the abort barrier already stopped/discarded these sessions
+                    }
+                }
                 rmSync(join(dirname(this.local.stateFile), 'findings', `${abort.task}.json`), { force: true });
                 this.dropTaskSessions();
                 this.state.sessions = this.keepSideSessions();
@@ -2276,6 +2346,7 @@ export class Telebaton {
             }
             this.state.abort = undefined;
             this.store.save();
+            await this.cleanupTaskTemps();
             await this.notifications.sendMarkdown('[abort]', abort.target === 'maintenance'
                 ? 'Maintenance session and queue aborted. Completed campaign reports are retained.'
                 : `Aborted ${abort.task}; restored its starting repository state and cleared the task queue.\nLogs: \`${abort.archiveDir}\`\nRecovery snapshot: \`${abort.backupRef}\``);
@@ -2525,6 +2596,7 @@ export class Telebaton {
             `running: ${escapeHtml(this.runningTask() ?? 'nothing')}${this.planBusy ? ' (plan answering)' : ''}${this.chat.pendingQuestions() ? ` (${this.chat.pendingQuestions()} question(s) waiting)` : ''}`,
             `focus: ${s.focus ?? '-'}${this.chatBusy ? ' (chat answering)' : ''}`,
             `continue: ${this.continuationTarget() ?? '-'}`,
+            ...(s.sessions.implement?.tempId ? [`temporary: ${code(this.temps.directory(s.sessions.implement.tempId))}`] : []),
             ...(s.maintenance ? [escapeHtml(this.maintenance.status())] : []),
             ...(s.abort ? [`abort: ${s.abort.target}, ${s.abort.phase}${s.abort.detail ? ` — ${escapeHtml(s.abort.detail)}` : ''}; /abort to retry`] : []),
             ...(s.taskQueue ? [`task queue${s.taskQueue.paused ? ' (paused)' : ''}: ${escapeHtml(s.taskQueue.ids.join(', ') || 'last task in progress')}`] : []),
@@ -2558,6 +2630,7 @@ export class Telebaton {
                 await this.notifications.send(`stopped leftover ${reaped.map((n) => `/${n}`).join(', ')} from a previous run`);
             }
             const s = this.state;
+            if (s.taskComplete && s.task) this.temps.finish(s.task.id);
             if (s.taskQueue) {
                 // Session creation saves before the queue cursor is advanced.
                 if (s.sessions.implement && s.taskQueue.ids[0] === s.task?.id) s.taskQueue.ids.shift();

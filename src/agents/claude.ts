@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { temporaryEnvironment, temporaryPrompt } from '../task-temp.ts';
 import { query, type CanUseTool, type Options } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentConfig } from '../config.ts';
 import { findTranscript, readClaudeTranscript } from '../logs/claude.ts';
@@ -89,6 +90,7 @@ class ClaudeSession implements AgentSession {
         if (this.closed) throw new Error('Claude session was discarded');
         this.abort = new AbortController();
         const options: Options = {
+            ...(this.opts.tempDir ? { env: temporaryEnvironment(this.opts.tempDir) } : {}),
             cwd: this.opts.cwd,
             model: this.agent.model,
             systemPrompt: { type: 'preset', preset: 'claude_code' },
@@ -103,7 +105,7 @@ class ClaudeSession implements AgentSession {
         // `result` holds only the last text block; a reply split around a closing line would lose its body.
         let reply: string[] = [];
         try {
-            for await (const m of query({ prompt: text, options })) {
+            for await (const m of query({ prompt: temporaryPrompt(text, this.opts.tempDir), options })) {
                 if (m.type === 'assistant') {
                     for (const block of m.message.content) {
                         if (block.type === 'tool_use') {
@@ -150,6 +152,7 @@ class ClaudeSession implements AgentSession {
     }
 
     async discard() { this.closed = true; await this.interrupt(); }
+    setTempDirectory(directory: string) { this.opts = { ...this.opts, tempDir: directory }; }
 
     async setReadOnly(on: boolean): Promise<void> {
         this.opts = { ...this.opts, readOnly: on };

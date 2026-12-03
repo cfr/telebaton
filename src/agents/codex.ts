@@ -8,6 +8,7 @@ import { type Message, type Transcript } from '../logs/markdown.ts';
 import type { Adapter, AgentSession, SessionOptions, TurnResult, TurnState } from './types.ts';
 import { groupAlive, killGroup } from '../jobs.ts';
 import { normalizeCodexUsage } from '../logs/codex-usage.ts';
+import { temporaryEnvironment, temporaryPrompt } from '../task-temp.ts';
 
 interface Saved {
     process?: { pid: number; birth: string };
@@ -91,6 +92,7 @@ class CodexSession implements AgentSession {
         renameSync(`${this.file}.tmp`, this.file);
     }
     async send(text: string): Promise<TurnResult> {
+        text = temporaryPrompt(text, this.opts.tempDir);
         if (this.closed) throw new Error('Codex session is closed');
         if (this.child || (this.saved.process && groupAlive(this.saved.process.pid))) {
             throw new Error('Codex session is still running; /stop it before continuing');
@@ -117,7 +119,7 @@ class CodexSession implements AgentSession {
         let completed = false;
         let stderr = '';
         try {
-            const child = spawn(this.executable, args, { cwd: this.opts.cwd, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+            const child = spawn(this.executable, args, { cwd: this.opts.cwd, env: temporaryEnvironment(this.opts.tempDir), detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
             this.child = child;
             if (child.pid) {
                 this.saved.process = { pid: child.pid, birth: processBirth(child.pid) };
@@ -189,6 +191,7 @@ class CodexSession implements AgentSession {
         }
     }
     async close() { this.closed = true; await this.interrupt(); }
+    setTempDirectory(directory: string) { this.opts = { ...this.opts, tempDir: directory }; }
     async discard() {
         await this.close();
         this.discarded = true;

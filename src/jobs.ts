@@ -53,11 +53,11 @@ export async function killGroup(pgid: number, graceMs = 3000) {
     }
 }
 
-function spawnToLog(cmd: string, cwd: string, log: string): ChildProcess {
+function spawnToLog(cmd: string, cwd: string, log: string, env?: NodeJS.ProcessEnv): ChildProcess {
     const fd = openSync(log, 'w');
     try {
         // detached gives the job its own process group, so stop() reaches its children too
-        return spawn('sh', ['-c', cmd], { cwd, detached: true, stdio: ['ignore', fd, fd] });
+        return spawn('sh', ['-c', cmd], { cwd, env, detached: true, stdio: ['ignore', fd, fd] });
     } finally {
         closeSync(fd);
     }
@@ -108,17 +108,17 @@ export class Jobs {
         return this.jobs.get(name);
     }
 
-    run(name: string, cmd: string, cwd: string): Promise<{ code: number; log: string }> {
+    run(name: string, cmd: string, cwd: string, env?: NodeJS.ProcessEnv): Promise<{ code: number; log: string }> {
         return new Promise((resolve, reject) => {
-            const job = this.start(name, cmd, cwd, (j, code) => resolve({ code: code ?? 128, log: j.log }));
+            const job = this.start(name, cmd, cwd, (j, code) => resolve({ code: code ?? 128, log: j.log }), env);
             job.child.once('error', reject);
         });
     }
 
-    start(name: string, cmd: string, cwd: string, onExit: (job: Job, code: number | null) => void): Job {
+    start(name: string, cmd: string, cwd: string, onExit: (job: Job, code: number | null) => void, env?: NodeJS.ProcessEnv): Job {
         if (this.jobs.has(name)) throw new Error(`/${name} is already running`);
         const log = this.logFile(name);
-        const job: Job = { name, child: spawnToLog(cmd, cwd, log), started: Date.now(), log, stopping: false };
+        const job: Job = { name, child: spawnToLog(cmd, cwd, log, env), started: Date.now(), log, stopping: false };
         this.jobs.set(name, job);
         if (job.child.pid) {
             writeFileSync(this.pidFile(name), `${job.child.pid}\n`);

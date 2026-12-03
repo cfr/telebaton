@@ -171,6 +171,25 @@ For maintenance, abort removes the active session and queue without resetting pr
 The campaign manifest, frozen baseline, completed reports and exported logs are retained. A new
 `/maintenance <chunk> [agent]` can start a fresh attempt at an unfinished chunk.
 
+Implementation tasks get a tracked temporary directory under
+`<system-temp>/telebaton-tasks-<state-hash>/<unique-id>/`. Implementation, feedback, review,
+repairs, handoffs and the verification gate share it. `/status` shows its path. Codex, Claude and
+gate processes receive `TMPDIR`, `TMP` and `TEMP` pointing there. OpenCode uses a separate service,
+so its prompts explicitly require exporting those variables in shell commands and putting copied
+builds, probes, captures and Chromium profiles in the task directory.
+
+Telebaton removes this directory automatically after the task completes its full workflow or an
+abort finishes. Paused, failed and interrupted tasks retain it across restarts. Cleanup waits for
+owned agent work, gates and live process references to stop; registered Git worktrees inside the
+directory also defer removal. Deferred cleanup is retried and reported without repeating model
+turns. Process-reference checks currently require Linux `/proc`; unavailable checks retain files.
+Reports, transcripts, usage records and project files remain outside this cleanup. Agents must put
+evidence needed after task completion in their report or durable project logs.
+
+Only directories allocated and recorded by Telebaton are removed. Existing shared `/tmp/opencode`
+files and hardcoded paths outside the task directory are not attributed by guessing which files
+appeared during a session. Independent planning/chat sessions do not share a task's temporary files.
+
 `[flow] feedback_rounds` defaults to the number of feedback agents; `0` skips feedback. Each step
 includes the initial check and any repair verification turns in the same checker session. Those
 verification turns keep the same round number. Open findings go back to the implementer and are

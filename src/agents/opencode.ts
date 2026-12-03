@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import type { AgentConfig } from '../config.ts';
 import { OpencodeWork } from './opencode-work.ts';
+import { temporaryPrompt } from '../task-temp.ts';
 import { fromOpencode, type OcExport } from '../logs/opencode.ts';
 import type { Transcript } from '../logs/markdown.ts';
 import type { Adapter, AgentSession, Asker, SessionOptions, TurnResult, TurnState, UnsolicitedEvent } from './types.ts';
@@ -272,17 +273,19 @@ class OpencodeSession implements AgentSession {
     readonly agent: AgentConfig;
     readonly id: string;
     private work: OpencodeWork;
+    private tempDir?: string;
 
     constructor(oc: OpencodeAdapter, agent: AgentConfig, id: string, opts: SessionOptions) {
         this.oc = oc;
         this.agent = agent;
         this.id = id;
+        this.tempDir = opts.tempDir;
         this.work = new OpencodeWork(oc.api.bind(oc), id, opts.cwd, opts.pendingWorkState,
             (state) => opts.savePendingWork?.(id, state));
     }
 
     async send(text: string): Promise<TurnResult> {
-        const prompt = await this.work.preparePrompt(text);
+        const prompt = await this.work.preparePrompt(temporaryPrompt(text, this.tempDir));
         const since = Date.now();
         const end = this.oc.waitForEnd(this.id, since);
         let sent: { data: { id: string } };
@@ -333,6 +336,7 @@ class OpencodeSession implements AgentSession {
     }
 
     async discard(): Promise<void> { await this.oc.discard(this.id); }
+    setTempDirectory(directory: string) { this.tempDir = directory; }
 
     async setReadOnly(on: boolean): Promise<void> {
         await this.oc.api('POST', `/api/session/${this.id}/agent`, { agent: on ? 'plan' : 'build' });
