@@ -391,6 +391,8 @@ test('restart keeps successful artifacts and pauses the remaining range', async 
         const restored = new Store(f.stateFile);
         const flow = f.makeFlow(restored);
         await flow.recover();
+        await f.outbox.flush();
+        assert.match(f.sent.at(-1)!, /Saved maintenance queue paused after restart/);
         assert.equal(restored.state.maintenance?.queue?.paused, true);
         assert.equal(f.calls.length, 2);
         assert.equal(readFileSync(join(f.project.logDir, 'R01.01-kimi.md'), 'utf8'), first);
@@ -398,6 +400,71 @@ test('restart keeps successful artifacts and pauses the remaining range', async 
         await flow.resume();
         assert.equal(f.calls.length, 3);
         assert.equal(restored.state.maintenance?.queue, undefined);
+    } finally { f.close(); }
+});
+
+for (const kind of ['init', 'review'] as const) {
+    test(`restart is silent after completed maintenance ${kind}`, async () => {
+        const f = setup();
+        try {
+            if (kind === 'init') f.respond(async () => ({ outcome: 'succeeded', text: generated(document.replaceAll('R01', 'R02')) }));
+            await f.flow.command(kind === 'init' ? 'init R02 sol' : 'R01.01-R01.02 k3');
+            await f.outbox.flush();
+            f.sent.length = 0;
+            const restored = new Store(f.stateFile);
+            await f.makeFlow(restored).recover();
+            await f.outbox.flush();
+            assert.deepEqual(f.sent, []);
+            assert.equal(restored.state.maintenance?.active?.status, 'completed');
+            assert.equal(restored.state.maintenance?.queue, undefined);
+            assert.equal(f.calls.length, kind === 'init' ? 1 : 2);
+        } finally { f.close(); }
+    });
+}
+
+for (const pendingTurn of [false, true]) {
+    test(`restart clears an exhausted maintenance queue${pendingTurn ? ' after collecting the final reply' : ''}`, async () => {
+        const f = setup();
+        try {
+            await f.flow.command('R01.01 k3');
+            await f.outbox.flush();
+            f.sent.length = 0;
+            const s = f.store.state.maintenance!;
+            s.queue = { campaign: 'R01', ids: pendingTurn ? ['R01.01'] : [], agent: f.project.agents.get('k3')!, paused: false };
+            if (pendingTurn) {
+                s.active!.status = 'running';
+                s.active!.unsettled = true;
+                s.active!.result = undefined;
+                s.campaigns.R01.reports = {};
+            }
+            f.store.save();
+            const restored = new Store(f.stateFile);
+            await f.makeFlow(restored).recover();
+            await f.outbox.flush();
+            assert.doesNotMatch(f.sent.join('\n'), /paused after restart|to resume/);
+            assert.equal(restored.state.maintenance?.active?.status, 'completed');
+            assert.equal(restored.state.maintenance?.queue, undefined);
+            assert.equal(new Store(f.stateFile).state.maintenance?.queue, undefined);
+            assert.equal(Object.keys(restored.state.maintenance!.campaigns.R01.reports).length, 1);
+            assert.equal(f.calls.length, 1);
+        } finally { f.close(); }
+    });
+}
+
+test('restart reports an unfinished standalone maintenance session without claiming a queue is paused', async () => {
+    const f = setup();
+    try {
+        f.respond(async () => ({ outcome: 'failed', text: '', error: 'provider unavailable' }));
+        await f.flow.command('init R02 sol');
+        await f.outbox.flush();
+        f.sent.length = 0;
+        const restored = new Store(f.stateFile);
+        await f.makeFlow(restored).recover();
+        await f.outbox.flush();
+        assert.match(f.sent.join('\n'), /Saved maintenance session restored after restart/);
+        assert.doesNotMatch(f.sent.join('\n'), /queue paused/);
+        assert.equal(restored.state.maintenance?.active?.status, 'failed');
+        assert.equal(f.calls.length, 1);
     } finally { f.close(); }
 });
 

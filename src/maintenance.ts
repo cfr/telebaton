@@ -692,7 +692,15 @@ export class MaintenanceFlow {
         if (s.active?.status === 'preparing' && s.active.session && !s.active.since) s.active.status = 'interrupted';
         this.store.save();
         if (this.pending) await this.poll();
-        await this.notify.send(`${this.status()}\nSaved maintenance queue paused after restart; /maintenance or /continue maintenance to resume`);
+        if (s.queue && !s.queue.ids.length) {
+            s.queue = undefined;
+            this.store.save();
+        }
+        if (s.queue) {
+            await this.notify.send(`${this.status()}\nSaved maintenance queue paused after restart; /maintenance or /continue maintenance to resume`);
+        } else if (this.pending || (s.active && s.active.status !== 'completed')) {
+            await this.notify.send(`${this.status()}\nSaved maintenance session restored after restart; /status to check it or /continue maintenance to resume`);
+        }
     }
 
     async poll() {
