@@ -45,7 +45,7 @@ const help = `/next [agent] [id] - start the next PLAN item (or a given one)
 /fix [notes] - reviewer applies fixes and commits
 /feedback [agent] - run a feedback check of the current task now (one more round)
 /skip - skip the current feedback step, then continue or finish
-/continue [role] [notes] - resume the latest activity; an explicit role overrides the target
+/continue [role] [notes] - resume the latest activity (and its task queue); an explicit role overrides the target
 /gate - run the gate on the current session's commits now, then continue as after a turn
 /recover - resume a saved successful gate and retry pending notifications
 /todo [id] - list PLAN.md "Next" items (or show one in full)
@@ -1071,7 +1071,7 @@ export class Telebaton {
         }
         const text = this.project.prompts.continue + (notes ? `\n\n${notes}` : '');
         this.state.focus = role;
-        await this.turn(role, text, 'continuing');
+        await this.turn(role, text, 'continuing', { resumeQueue: true });
     }
 
     private async fix(notes: string) {
@@ -1383,7 +1383,7 @@ export class Telebaton {
             await this.notifications.send('no session to talk to; /next, /review or /plan');
             return;
         }
-        await this.turn(role, text, 'working', 0, false);
+        await this.turn(role, text, 'working', { quote: false });
     }
 
     private detach(p: Promise<void>) {
@@ -1393,7 +1393,8 @@ export class Telebaton {
         });
     }
 
-    private async turn(role: Role, text: string, doing: string, gateAttempt = 0, quote = true) {
+    private async turn(role: Role, text: string, doing: string,
+        { gateAttempt = 0, quote = true, resumeQueue = false }: { gateAttempt?: number; quote?: boolean; resumeQueue?: boolean } = {}) {
         if (this.state.abort) throw new Error('abort is pending; /abort to finish it');
         if (this.state.sessions[role]?.swapRequested) throw new Error('agent handoff is pending; wait before sending another turn');
         const handoff = this.state.sessions[role]?.handoff;
@@ -1406,6 +1407,11 @@ export class Telebaton {
         this.claim(role);
         this.flowing++;
         try {
+            const queue = this.state.taskQueue;
+            if (resumeQueue && queue?.paused && queue.current === this.state.task?.id && this.taskInProgress()) {
+                queue.paused = false;
+                this.store.save();
+            }
             let r: TurnResult;
             let settled: { waiting: boolean; from?: string };
             try {
@@ -1987,7 +1993,7 @@ export class Telebaton {
             await this.notifications.sendLog(`gate failed at ${g.failedStep} (${g.seconds.toFixed(0)} s); log: ${gateFile}`, tail(g.log, 60));
             if (attempt === 0) {
                 const text = fill(this.project.prompts.gateFailed, this.vars({ step: g.failedStep ?? '', output: tail(g.log, 60) }));
-                await this.turn(role, text, `fixing the gate failure`, 1);
+                await this.turn(role, text, `fixing the gate failure`, { gateAttempt: 1 });
             } else {
                 await this.notifications.send('gate failed twice; waiting for you (plain text to the agent, or fix it yourself and /review)');
             }
@@ -2155,7 +2161,7 @@ export class Telebaton {
         if (!args && this.state.taskQueue) {
             this.state.taskQueue.paused = true;
             this.store.save();
-            await this.notifications.send('task queue paused; finish the current task, then /next to resume, or /next cancel');
+            await this.notifications.send('task queue paused; /continue resumes the current task and queue, /next resumes after completion, /next cancel clears future tasks');
         }
         if (args === 'chat') {
             if (this.chatBusy) {
@@ -2647,7 +2653,7 @@ export class Telebaton {
             }
             commands.set('help', 'commands');
             await this.notifications.takeOver(text, [...commands].map(([command, description]) => ({ command, description })));
-            if (s.taskQueue) await this.notifications.send('saved task queue paused after restart; finish the current task, then /next to resume');
+            if (s.taskQueue) await this.notifications.send('saved task queue paused after restart; /continue resumes the current task and queue, or /next after completion');
             if (s.gateContinuation) {
                 await this.notifications.send('saved successful gate has pending workflow steps; /recover to resume without rerunning the gate');
             }

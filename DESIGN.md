@@ -127,9 +127,12 @@ queued ID, current entries at its number, any matching task name at another numb
 to inspect the revised plan, confirm a replacement range, or cancel. A plain `/next` retains the
 original IDs; renumbered tasks require a newly confirmed range.
 
-`/stop` pauses the queue before interrupting work; `/next` resumes it once the current task is
-complete. Restart preserves the queue paused and does not start agents automatically. `/next
-cancel` clears future tasks without interrupting current work. A confirmed explicit single-task
+`/stop` pauses the queue before interrupting work. `/continue` on an unfinished current queued
+task resumes the queue after claiming its implementation, feedback or review turn; completion
+and gate checks still control advancement. Side-session continuations leave the queue paused.
+`/next` resumes it once the current task is complete. Restart preserves the queue paused and
+does not start agents automatically; the same continuation rules apply. `/next cancel` clears
+future tasks without interrupting current work. A confirmed explicit single-task
 start replaces the queue. `/status` includes the remaining IDs and paused state.
 
 `CHANGELOG.md` stays with the agents, as today: the implementing agent moves its item from

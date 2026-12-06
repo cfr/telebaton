@@ -398,6 +398,115 @@ test('stop pauses future tasks and /next resumes a persisted queue without anoth
     } finally { await restarted.shutdown(); await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
+for (const role of ['implement', 'feedback', 'review'] as const) {
+    test(`/continue ${role} resumes a stopped queued task and advances after successful completion`, async () => {
+        const f = setup([], { review: role === 'review' ? 'sol' : '', feedback: role === 'feedback' ? ['ds'] : [] });
+        queuedPlan(f);
+        f.chat.ask = async () => 'start';
+        const agentName = { implement: 'kimi', feedback: 'ds', review: 'sol' }[role];
+        const create = f.adapter.create.bind(f.adapter);
+        let failed = false;
+        const resumed: string[] = [];
+        f.adapter.create = async (agent, opts) => {
+            const session = await create(agent, opts);
+            if (agent.name === agentName) {
+                const send = session.send.bind(session);
+                session.send = async (text) => {
+                    if (!failed) { failed = true; return { outcome: 'failed', text: '', error: 'Temporary provider failure' }; }
+                    resumed.push(session.id);
+                    return send(text);
+                };
+            }
+            return session;
+        };
+        let restarted: Harness | undefined;
+        try {
+            await f.h.nextTask('0171..0172');
+            assert.equal(f.store.state.task?.id, '0171-first');
+            assert.equal(f.store.state.taskComplete, false);
+            const sessionId = f.store.state.sessions[role]!.id;
+            await f.h.stop();
+            assert.equal(f.store.state.taskQueue?.paused, true);
+            if (role === 'feedback') {
+                await f.h.shutdown();
+                const store = new Store(f.local.stateFile);
+                f.store.state = store.state;
+                restarted = new Telebaton(f.local, store, f.chat) as unknown as Harness;
+                restarted.adapters = { codex: f.adapter, opencode: f.adapter, claude: f.adapter };
+                restarted.live.clear();
+                await restarted.announce();
+                assert.equal(store.state.taskQueue?.paused, true);
+            }
+            f.chat.ask = async () => { throw new Error('continuing the queue must not ask again'); };
+            await (restarted ?? f.h).continueTurn(role === 'implement' ? '' : role);
+            assert.equal(resumed[0], sessionId, 'the stopped session resumes before the next task starts');
+            assert.equal(f.store.state.task?.id, '0172-second');
+            assert.equal(f.store.state.taskComplete, true);
+            assert.equal(f.store.state.taskQueue, undefined);
+            assert.equal(f.sent.at(-1), 'task range complete');
+        } finally { await restarted?.shutdown(); await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
+    });
+}
+
+test('a failed continuation holds the queue and another /stop keeps it paused after completion', async () => {
+    const f = setup([], { review: '', feedback: [] });
+    queuedPlan(f);
+    f.chat.ask = async () => 'start';
+    f.setImplementationCommits(false);
+    f.setImplementationOutcome('failed');
+    try {
+        await f.h.nextTask('0171..0172');
+        await f.h.stop();
+        await f.h.continueTurn('implement');
+        assert.equal(f.store.state.taskQueue?.paused, false);
+        assert.equal(f.store.state.task?.id, '0171-first');
+        assert.equal(f.store.state.taskComplete, false);
+        assert.deepEqual(f.store.state.taskQueue?.ids, ['0172-second']);
+
+        const session = f.h.live.get('implement')!;
+        const send = session.send.bind(session);
+        let release!: () => void;
+        let started!: () => void;
+        const blocked = new Promise<void>((resolve) => { release = resolve; });
+        const entered = new Promise<void>((resolve) => { started = resolve; });
+        session.send = async (text) => { started(); await blocked; return send(text); };
+        f.setImplementationCommits(true);
+        f.setImplementationOutcome('succeeded');
+        const continuing = f.h.continueTurn('implement');
+        await entered;
+        await f.h.stop();
+        release();
+        await continuing;
+        assert.equal(f.store.state.taskComplete, true);
+        assert.equal(f.store.state.task?.id, '0171-first');
+        assert.equal(f.store.state.taskQueue?.paused, true);
+        assert.deepEqual(f.store.state.taskQueue?.ids, ['0172-second']);
+    } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test('side-session, rejected and completed-task continuations leave a paused task queue paused', async () => {
+    const f = setup([], { review: '', feedback: [] });
+    queuedPlan(f);
+    f.chat.ask = async () => 'start';
+    f.setImplementationCommits(false);
+    f.setImplementationOutcome('failed');
+    try {
+        await f.h.nextTask('0171..0172');
+        await f.h.stop();
+        await f.commands.get('plan')!('sol Discuss ownership');
+        await f.h.continueTurn('plan');
+        assert.equal(f.store.state.taskQueue?.paused, true);
+        f.h.busy = 'implement';
+        await assert.rejects(f.h.continueTurn('implement'), /busy: implement/);
+        f.h.busy = null;
+        assert.equal(f.store.state.taskQueue?.paused, true);
+        f.store.state.taskComplete = true;
+        await f.h.continueTurn('implement');
+        assert.equal(f.store.state.taskQueue?.paused, true);
+        assert.deepEqual(f.store.state.taskQueue?.ids, ['0172-second']);
+    } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
 test('unfinished tasks and changed queued PLAN items block queue progress without dropping work', async () => {
     const f = setup([], { review: '', feedback: [] });
     queuedPlan(f);

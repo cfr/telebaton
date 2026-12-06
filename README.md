@@ -136,10 +136,13 @@ If PLAN.md renames or renumbers a queued task, the error shows the saved ID, the
 with that number, and any matching task name at another number. Check `/todo` and confirm a new
 range to replace the queue; `/next` alone keeps the original saved IDs.
 
-`/stop` pauses the queue as well as interrupting active work. Finish the current task, then use
-`/next` to resume the remaining tasks without another confirmation. The queue survives restarts
-in a paused state. `/next cancel` clears future tasks without stopping the current one. Starting
-an explicitly selected single task replaces the queue only after confirmation.
+`/stop` pauses the queue as well as interrupting active work. `/continue` on the current queued
+task resumes both that task and its queue; remaining tasks start automatically after the current
+task completes its gate and configured checks. Continuing planning, chat or maintenance leaves
+the task queue paused. If the current task is already complete, `/next` resumes the remaining
+tasks without another confirmation. The queue survives restarts in a paused state, with the same
+`/continue` and `/next` behavior. `/next cancel` clears future tasks without stopping the current
+one. Starting an explicitly selected single task replaces the queue only after confirmation.
 If a queued task's implementation session could not be created, `/next` retries that task and
 preserves the remaining queue. It also recovers older saved startup failures with no task session.
 
@@ -221,7 +224,7 @@ literal `\n` sequences in quoted `-m` arguments. Earlier commits are not rewritt
 | `/fix [notes]` | Apply review fixes in the reviewer session. |
 | `/feedback [agent]` | Run another feedback check. |
 | `/skip` | Skip the current feedback checker, then continue or finish if automatic review is disabled. |
-| `/continue [role] [notes]` | Resume the latest activity, or an explicitly selected role. |
+| `/continue [role] [notes]` | Resume the latest activity or selected role, and its task queue. |
 | `/gate` | Verify the focused implementation/review session's commits and continue the flow. |
 | `/recover` | Resume a saved successful-gate transition and retry pending notifications. |
 | `/todo [id]` | List Next items or show one in full, without an agent. |
