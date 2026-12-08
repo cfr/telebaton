@@ -211,7 +211,7 @@ Unrelated programming errors still propagate.
   missing or multiply assigned aliases. Use the same idle checks and single diff/confirmation as
   `/roles`, preserving unrelated configuration and accumulated kept role changes.
 - `/status`: current task, step, which agent is running, last gate result
-- `/stop [chat|plan]`: interrupt the running agent (or the chat, or the planner)
+- `/stop [implement|feedback|review|chat|plan|maintenance]`: interrupt and pause the running agent or explicit target
 - `/abort [task|maintenance]`: stop owned work, abandon the session and clear its queue. Tasks
   restore the checkpoint captured before `/next`; maintenance retains completed campaign reports.
   `/abort cancel` cancels only before rollback begins.
@@ -407,6 +407,22 @@ the project location, then interrupts the parent again to catch cleanup-triggere
 `/stop` targets a waiting session even without an active model turn. Polling pauses during stop
 cleanup, and interrupted waits cannot automatically advance after the jobs exit. Subagent and
 inbox checks still apply; cleanup does not infer completion from missing shell jobs alone.
+After interruption, only synthetic shell notices with structured `state: cancelled` metadata
+can be retired from an idle, stable session's inbox. The full notice text and shell ID are saved
+under `cancelledShellNotices` before cancellation through OpenCode's inbox API. A live matching
+shell, an active/racing session, missing persistence or a failed archive/API request retains the
+barrier. The next prompt describes these jobs as cancelled, not passed, and forbids automatic
+retries. Other inbox entries remain pending; a stable nonempty inbox does not count as a racing
+session or trigger repeated interruption by itself.
+
+Saved OpenCode task, planning and chat sessions get a durable `resumeRequired` guard before the
+adapter connects on startup. Startup interrupts them before notification delivery, and unsolicited
+starts are interrupted again while guarded. Explicit `/stop [role]` sets the same guard. Interrupted
+cleanup and late successful replies cannot advance the workflow or move the checked commit. Polling
+retries failed interruption while work remains. `/continue` releases the guard only after owned work
+settles; task continuation releases its implementation, feedback and review participants together,
+while planning and chat remain independent. This is a connected-client guard, not a server-side
+disable switch for OpenCode recovery while Telebaton is offline.
 
 Discovered child IDs, tool IDs, notification receipts and scan cursors persist with the session.
 Telebaton retains a waiting turn and its gate retry budget, serializes wakeups, and rechecks every

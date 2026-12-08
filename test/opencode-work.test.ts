@@ -13,6 +13,10 @@ const tool = (id = 'child', toolId = 'tool1', at = 100) => ({ type: 'tool', name
     state: { status: 'completed', input: { description: 'Independent review' }, metadata: { sessionID: id, status: 'running' } } });
 const notification = (id = 'child', at = 130): Msg => ({ id: `n${at}`, type: 'synthetic', time: { created: at },
     metadata: { source: 'subagent', childID: id, state: 'completed' } });
+const cancelledShell = (id = 'cancelled-notice', shellID = 'debuggers') => ({ id, type: 'synthetic', payload: {
+    text: '<background-result>Command cancelled because the server restarted</background-result>',
+    metadata: { source: 'shell', shellID, state: 'cancelled' },
+} });
 function fixture(saved?: PendingWorkState) {
     const sessions: Record<string, Session> = {
         root: { info: { id: 'root', outcome: 'succeeded', time: { updated: 111, idle: 112 } },
@@ -26,6 +30,7 @@ function fixture(saved?: PendingWorkState) {
     let hook: ((path: string) => void) | undefined;
     const requests: string[] = [];
     const removed: string[] = [];
+    const removedInbox: string[] = [];
     const api: WorkApi = async <T>(method: string, path: string): Promise<T> => {
         requests.push(path);
         hook?.(path);
@@ -42,7 +47,15 @@ function fixture(saved?: PendingWorkState) {
         const [, , , id, endpoint] = u.pathname.split('/');
         const s = sessions[id];
         if (!s) throw new Error(`unknown session ${id}`);
-        if (endpoint === 'inbox') return { data: s.inbox } as T;
+        if (endpoint === 'inbox') {
+            if (method === 'DELETE') {
+                const inboxID = decodeURIComponent(u.pathname.split('/')[5]);
+                removedInbox.push(`${id}/${inboxID}`);
+                s.inbox = s.inbox.filter((item) => (item as { id?: string }).id !== inboxID);
+                return undefined as T;
+            }
+            return { data: structuredClone(s.inbox) } as T;
+        }
         if (endpoint === 'message') {
             const type = u.searchParams.get('type') as 'assistant' | 'synthetic';
             const offset = Number(u.searchParams.get('cursor') ?? '0');
@@ -52,7 +65,7 @@ function fixture(saved?: PendingWorkState) {
         return { data: structuredClone(s.info) } as T;
     };
     const work = new OpencodeWork(api, 'root', '/repo', saved, (state) => { stored = structuredClone(state); });
-    return { work, sessions, api, requests, removed, saved: () => stored!, setActive(v: Record<string, object>) { active = v; },
+    return { work, sessions, api, requests, removed, removedInbox, saved: () => stored!, setActive(v: Record<string, object>) { active = v; },
         setShells(v: object[]) { shells = v; }, fail(path: string) { fail = path; }, hook(fn: (path: string) => void) { hook = fn; },
         finishChild() { sessions.child.info = { id: 'child', outcome: 'succeeded', time: { updated: 124, idle: 125 } }; active = {}; },
         consume() {
@@ -198,6 +211,112 @@ test('stop attempts the remaining jobs and reports a cleanup failure', async () 
     assert.equal(f.requests.at(-1), '/api/session/root/interrupt');
     assert.ok((await f.work.pending()).some((p) => p.id === 'root-job'));
 });
+
+test('interruption archives a cancelled shell notice before removing it and releases the pending-work barrier across restart', async () => {
+    const f = fixture(); f.finishChild(); f.consume();
+    const notice = cancelledShell();
+    f.sessions.root.inbox = [notice];
+    assert.ok((await f.work.pending()).some((p) => p.kind === 'inbox'));
+    f.hook((path) => {
+        if (path === '/api/session/root/inbox/cancelled-notice') {
+            assert.deepEqual(f.saved().sessions.root.cancelledShellNotices?.[notice.id],
+                { shellID: 'debuggers', text: notice.payload.text });
+        }
+    });
+    await f.work.interrupt();
+    assert.deepEqual(f.removedInbox, ['root/cancelled-notice']);
+    assert.equal(f.requests.at(-1), '/api/session/root/interrupt');
+    assert.deepEqual(await f.work.pending(), []);
+    const restored = new OpencodeWork(f.api, 'root', '/repo', f.saved(), () => {});
+    assert.deepEqual(await restored.pending(), []);
+    const prompt = await restored.preparePrompt('Review source and logs only; no GDB.');
+    assert.match(prompt.text, /Review source and logs only; no GDB/);
+    assert.match(prompt.text, /debuggers \(session root\)/);
+    assert.match(prompt.text, /not successful validation/);
+    assert.match(prompt.text, /Do not automatically repeat these workloads/);
+});
+
+test('interruption preserves user input, child results and unrecognized shell notices', async () => {
+    const f = fixture(); f.finishChild(); f.consume();
+    const other = [
+        { id: 'user', type: 'user', payload: { text: 'My queued instruction' } },
+        { id: 'child', type: 'synthetic', payload: { metadata: { source: 'subagent', state: 'cancelled', childID: 'child' } } },
+        { id: 'completed', type: 'synthetic', payload: { text: 'Passed', metadata: { source: 'shell', state: 'completed', shellID: 'passed' } } },
+        { id: 'failed', type: 'synthetic', payload: { text: 'Failed', metadata: { source: 'shell', state: 'failed', shellID: 'failed' } } },
+        { id: 'unknown', type: 'synthetic', payload: { text: 'Cancelled', metadata: { source: 'shell', state: 'cancelled' } } },
+        { id: 'move', type: 'move' },
+        { id: 'compact', type: 'compaction' },
+    ];
+    f.sessions.root.inbox = [cancelledShell(), ...other];
+    await f.work.interrupt();
+    assert.deepEqual(f.sessions.root.inbox, other);
+    assert.deepEqual(f.removedInbox, ['root/cancelled-notice']);
+    const pending = await f.work.pending();
+    assert.ok(pending.some((p) => p.kind === 'inbox'));
+    assert.equal(pending.some((p) => p.description.includes('changed during')), false, 'a stable inbox is not a racing resume');
+});
+
+test('a session without a durable archive callback retains cancellation notices', async () => {
+    const f = fixture(); f.finishChild(); f.consume();
+    f.sessions.root.inbox = [cancelledShell()];
+    const adapter = new OpencodeAdapter('http://unused');
+    Object.assign(adapter, { ensureEvents() {} });
+    adapter.api = f.api;
+    const session = adapter.resume({ name: 'glm', tag: 'glm', model: 'test/glm', harness: 'opencode' }, 'root', {
+        title: 'Untracked session', cwd: '/repo', asker: { permission: async () => 'reject', question: async () => '' },
+    });
+    await session.interrupt();
+    assert.deepEqual(f.removedInbox, []);
+    assert.ok((await session.pendingWork()).some((p) => p.kind === 'inbox'));
+});
+
+for (const failure of ['archive', 'delete'] as const) {
+    test(`a failed cancellation-notice ${failure} retains the inbox barrier and can be retried`, async () => {
+        const f = fixture(); f.finishChild(); f.consume();
+        f.sessions.root.inbox = [cancelledShell()];
+        await f.work.pending();
+        let fail = true;
+        const saved = f.saved();
+        const work = new OpencodeWork(f.api, 'root', '/repo', saved, (state) => {
+            if (failure === 'archive' && fail && state.sessions.root.cancelledShellNotices) throw new Error('archive unavailable');
+        });
+        if (failure === 'delete') f.fail('/inbox/cancelled-notice');
+        await assert.rejects(work.interrupt(), /unavailable/);
+        assert.equal(f.requests.at(-1), '/api/session/root/interrupt');
+        assert.deepEqual(f.removedInbox, []);
+        assert.ok((await work.pending()).some((p) => p.kind === 'inbox'));
+        fail = false; f.fail('');
+        await work.interrupt();
+        assert.deepEqual(await work.pending(), []);
+        assert.deepEqual(f.removedInbox, ['root/cancelled-notice']);
+    });
+}
+
+for (const live of ['session', 'shell', 'racing session'] as const) {
+    test(`a cancelled notice cannot hide a ${live} that survives interruption`, async () => {
+        const f = fixture(); f.finishChild(); f.consume();
+        f.sessions.root.inbox = [cancelledShell()];
+        let shellReads = 0;
+        let sessionReads = 0;
+        f.hook((path) => {
+            if (path.startsWith('/api/shell?') && ++shellReads === 3 && live === 'shell') {
+                f.setShells([{ id: 'debuggers', status: 'running', command: 'gdb', metadata: { sessionID: 'root' } }]);
+            }
+            // Two session reads in pending(), then the before/after retirement snapshot.
+            if (path === '/api/session/root' && ++sessionReads === 4 && live === 'racing session') {
+                f.sessions.root.info.time = { updated: 150, idle: 151 };
+            }
+        });
+        if (live === 'session') f.setActive({ root: { type: 'running' } });
+        await f.work.interrupt();
+        assert.deepEqual(f.removedInbox, []);
+        assert.equal(f.sessions.root.inbox.length, 1);
+        const pending = await f.work.pending();
+        assert.ok(pending.some((p) => p.kind === 'inbox'));
+        if (live === 'shell') assert.ok(pending.some((p) => p.kind === 'shell'));
+        if (live === 'session') assert.ok(pending.some((p) => p.kind === 'session'));
+    });
+}
 
 test('failed child exposes quota error without a synthetic completion and survives restart', async () => {
     const f = fixture();

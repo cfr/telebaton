@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
+import { OpencodeAdapter } from '../src/agents/opencode.ts';
 import { Telebaton } from '../src/telebaton.ts';
 import { Store } from '../src/state.ts';
 import { FindingStore } from '../src/findings.ts';
@@ -45,7 +46,7 @@ interface Harness {
     agentCommand(args: string): Promise<void>;
     roleList(): string;
     agentList(): string;
-    unsolicited(id: string, event: { phase: 'started' }): Promise<void>;
+    unsolicited(id: string, event: { phase: 'started' } | { phase: 'ended'; outcome: TurnResult['outcome'] }): Promise<void>;
 }
 const feedback = (findings: unknown[], verifications: unknown[] = [], verdict = findings.length ? 'findings' : 'clean') =>
     'Report.\n```telebaton-feedback\n' + JSON.stringify({ findings, verifications, verdict }) + '\n```\nVERDICT: ' + verdict;
@@ -448,7 +449,7 @@ for (const role of ['implement', 'feedback', 'review'] as const) {
     });
 }
 
-test('a failed continuation holds the queue and another /stop keeps it paused after completion', async () => {
+test('a failed continuation holds the queue and a later /stop prevents a late successful reply from advancing it', async () => {
     const f = setup([], { review: '', feedback: [] });
     queuedPlan(f);
     f.chat.ask = async () => 'start';
@@ -477,10 +478,12 @@ test('a failed continuation holds the queue and another /stop keeps it paused af
         await f.h.stop();
         release();
         await continuing;
-        assert.equal(f.store.state.taskComplete, true);
+        assert.equal(f.store.state.taskComplete, false);
         assert.equal(f.store.state.task?.id, '0171-first');
         assert.equal(f.store.state.taskQueue?.paused, true);
         assert.deepEqual(f.store.state.taskQueue?.ids, ['0172-second']);
+        assert.equal(f.store.state.sessions.implement?.resumeRequired, true);
+        assert.equal(existsSync(join(f.project, 'gate-count')), false);
     } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
@@ -1227,6 +1230,152 @@ test('startup discovers child work even when the previous bridge never recorded 
         await f.h.announce();
         assert.ok(f.store.state.sessions.implement?.workWait);
         await assert.rejects(f.h.startReview('sol'), /pending work/);
+        assert.equal(f.prompts.length, 0);
+    } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test('restart stops recovered OpenCode feedback and rejects automatic wakeups until explicit continuation', async () => {
+    const f = setup([], { review: '', feedback: ['glm'] });
+    const agent: AgentConfig = { name: 'glm', model: 'test/glm', tag: 'glm', harness: 'opencode' };
+    const checker = await f.adapter.create(agent, { title: '0170-task feedback', cwd: f.project,
+        asker: { permission: async () => 'reject', question: async () => '' } });
+    const base = f.git('rev-parse', 'HEAD');
+    f.store.state.sessions.feedback = { agent: 'glm', id: checker.id, title: '0170-task feedback', startSha: base,
+        checkedSha: base, turn: { since: 1, doing: 'checking' }, verificationPending: true, findingIds: ['0170-F01'] };
+    f.store.state.focus = 'feedback';
+    f.store.state.continueTarget = 'feedback';
+    f.store.state.taskQueue = { current: '0170-task', ids: ['0171-next'] };
+    f.store.save();
+    const config = join(f.project, 'telebaton.toml');
+    writeFileSync(config, readFileSync(config, 'utf8')
+        .replace('[agents.glm]\nharness="codex"', '[agents.glm]\nharness="opencode"').replace('model="test-glm"', 'model="test/glm"')
+        .replace('[agents.kimi]\nharness="codex"', '[agents.kimi]\nharness="opencode"').replace('model="test-kimi"', 'model="test/kimi"'));
+    let restored: Harness | undefined;
+    let running = true;
+    let stops = 0;
+    const instructions: string[] = [];
+    checker.turnState = async () => running ? { running: true } : { running: false, outcome: 'succeeded' };
+    checker.pendingWork = async () => running ? [{ kind: 'session', id: checker.id, description: 'automatic restart' }] : [];
+    checker.lastReply = async () => feedback([]);
+    checker.interrupt = async () => {
+        stops++;
+        running = false;
+        // Shell cleanup can itself wake the parent. Do not recurse or release the guard.
+        await restored?.unsolicited(checker.id, { phase: 'started' });
+    };
+    checker.send = async (text) => { instructions.push(text); return { outcome: 'failed', text: '', error: 'Test provider failure' }; };
+    const resume = mock.method(OpencodeAdapter.prototype, 'resume', (agent: AgentConfig) => {
+        assert.equal(new Store(f.local.stateFile).state.sessions.feedback?.resumeRequired, true,
+            'the pause is durable before connecting to OpenCode');
+        return agent.name === 'glm' ? checker : f.h.live.get('implement')!;
+    });
+    try {
+        const store = new Store(f.local.stateFile);
+        f.store.state = store.state;
+        restored = new Telebaton(f.local, store, f.chat) as unknown as Harness;
+        resume.mock.restore();
+        restored.adapters = { codex: f.adapter, opencode: f.adapter, claude: f.adapter };
+        restored.live.clear();
+        await restored.announce();
+        assert.ok(stops >= 1);
+        assert.equal(store.state.sessions.feedback?.resumeRequired, true);
+        assert.equal(store.state.sessions.implement?.resumeRequired, true);
+        assert.equal(store.state.sessions.feedback?.verificationPending, true);
+        assert.deepEqual(store.state.sessions.feedback?.findingIds, ['0170-F01']);
+        assert.equal(store.state.taskQueue?.paused, true);
+
+        const previousStops = stops;
+        running = true;
+        await restored.unsolicited(checker.id, { phase: 'started' });
+        await restored.unsolicited(checker.id, { phase: 'ended', outcome: 'succeeded' });
+        await restored.drainWork();
+        assert.equal(stops, previousStops + 1);
+        assert.equal(instructions.length, 0);
+        assert.equal(f.prompts.length, 0);
+        assert.equal(existsSync(join(f.project, 'gate-count')), false);
+        assert.equal(store.state.sessions.feedback?.checkedSha, base);
+        assert.equal(store.state.taskComplete, undefined);
+
+        await restored.continueTurn('feedback Source and logs only; no GDB.');
+        assert.equal(instructions.length, 1);
+        assert.match(instructions[0], /Source and logs only; no GDB/);
+        assert.equal(store.state.sessions.feedback?.id, checker.id);
+        assert.equal(store.state.sessions.feedback?.resumeRequired, undefined);
+        assert.equal(store.state.sessions.implement?.resumeRequired, undefined);
+        assert.equal(store.state.taskQueue?.paused, false);
+    } finally {
+        resume.mock.restore();
+        await restored?.shutdown(); await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true });
+    }
+});
+
+test('explicit stop persists a pause and continuation cannot bypass surviving owned jobs', async () => {
+    const f = setup([]);
+    const impl = f.h.live.get('implement')!;
+    let pending = true;
+    let stops = 0;
+    impl.interrupt = async () => { stops++; };
+    impl.pendingWork = async () => pending ? [{ kind: 'shell', id: 'debuggers', description: 'gdb jobs' }] : [];
+    try {
+        await f.h.stop('implement');
+        assert.equal(new Store(f.local.stateFile).state.sessions.implement?.resumeRequired, true);
+        await assert.rejects(f.h.continueTurn('implement'), /still has pending work/);
+        assert.equal(f.prompts.length, 0);
+        assert.equal(f.store.state.sessions.implement?.resumeRequired, true);
+        pending = false;
+        await f.h.drainWork();
+        await f.h.unsolicited(impl.id, { phase: 'started' });
+        assert.ok(stops >= 3);
+        assert.equal(f.prompts.length, 0);
+        assert.equal(existsSync(join(f.project, 'gate-count')), false);
+        f.setImplementationCommits(false);
+        f.setImplementationOutcome('failed');
+        await f.h.continueTurn('implement');
+        assert.equal(f.prompts.length, 1);
+        assert.equal(f.store.state.sessions.implement?.resumeRequired, undefined);
+    } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test('failed pause interruption retains the barrier and polling retries without advancing', async () => {
+    const f = setup([]);
+    const impl = f.h.live.get('implement')!;
+    let running = true;
+    let stops = 0;
+    impl.turnState = async () => running ? { running: true } : { running: false, outcome: 'succeeded' };
+    impl.pendingWork = async () => running ? [{ kind: 'session', id: impl.id, description: 'still running' }] : [];
+    impl.interrupt = async () => {
+        if (++stops === 1) throw new Error('Temporary service error');
+        running = false;
+    };
+    try {
+        await assert.rejects(f.h.stop('implement'), /Temporary service error/);
+        assert.equal(f.store.state.sessions.implement?.resumeRequired, true);
+        assert.ok(f.store.state.sessions.implement?.workWait);
+        await f.h.drainWork();
+        await f.h.drainWork();
+        assert.equal(stops, 2);
+        assert.equal(running, false);
+        assert.equal(f.store.state.sessions.implement?.workWait, undefined);
+        assert.equal(f.store.state.sessions.implement?.resumeRequired, true);
+        assert.equal(f.prompts.length, 0);
+    } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test('a stable paused inbox stays pending without repeatedly interrupting an idle session', async () => {
+    const f = setup([]);
+    const impl = f.h.live.get('implement')!;
+    let stops = 0;
+    impl.interrupt = async () => { stops++; };
+    impl.pendingWork = async () => [{ kind: 'inbox', id: impl.id, description: 'queued user instruction' }];
+    try {
+        await f.h.stop('implement');
+        for (let i = 0; i < 3; i++) await f.h.drainWork();
+        assert.equal(stops, 1);
+        assert.ok(f.store.state.sessions.implement?.workWait);
+        assert.equal(f.store.state.sessions.implement?.resumeRequired, true);
+        assert.equal(f.prompts.length, 0);
+        await assert.rejects(f.h.continueTurn('implement'), /still has pending work/);
+        assert.equal(stops, 2);
         assert.equal(f.prompts.length, 0);
     } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
 });

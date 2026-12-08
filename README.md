@@ -242,7 +242,7 @@ literal `\n` sequences in quoted `-m` arguments. Earlier commits are not rewritt
 | `/chat stop` | Close that chat; its log stays. |
 | `/summary [role] [agent]` | Ask a fresh read-only session to summarize a session log. |
 | `/status` | Show the task, running/pending work, sessions, and last gate. |
-| `/stop [chat\|plan\|maintenance]` | Interrupt the active agent, or only the explicit target. |
+| `/stop [implement\|feedback\|review\|chat\|plan\|maintenance]` | Interrupt and pause the active agent, or only the explicit target. |
 | `/abort [task\|maintenance]` | Abandon the session/queue and restore an implementation task's starting state. |
 | `/abort cancel` | Cancel an abort before rollback begins; leave the task stopped. |
 | `/agents` | List configured agent aliases and models. |
@@ -551,14 +551,26 @@ in state and appear in `/status` and later checker prompts as skipped, never as 
 parent, terminates its owned shell jobs (including jobs from discovered descendants), then
 interrupts again in case cleanup woke the parent. Unrelated jobs are left alone. Remaining
 subagents or queued work still hold the barrier; stopping does not automatically advance the task.
+When a stopped shell leaves a cancellation notification queued, Telebaton archives its text in
+saved session state before removing that notice from OpenCode's inbox. The next prompt reports
+the cancellation as unfinished validation and instructs the agent not to repeat the workload
+automatically. User messages, child-agent results and other inbox entries still hold the barrier.
 
 Child IDs, message cursors, and waiting turns persist in state. Startup also rediscovers work
 from opencode's durable transcript. If an unexpected writer resume overlaps another phase,
 automation pauses. After pending work settles, `/gate` verifies the current tree and restarts
 feedback; an older green result does not clear the conflict.
 
-After a restart, opencode turns can still be running and are followed through completion. Claude
-turns are reported as interrupted because their SDK process stops with Telebaton. Graceful
+After a restart, saved OpenCode task, planning and chat sessions are paused and interrupted,
+including their owned shell jobs. OpenCode can automatically wake a session after its own restart
+or a background result; Telebaton interrupts those wakeups until `/continue` authorizes work again.
+`/status` shows which sessions require continuation. Continuing a task releases its existing
+implementation, feedback and review sessions together, after checking that owned jobs have stopped;
+planning and chat require their own continuation. `/stop feedback` (or another explicit role)
+also keeps that session paused across later wakeups and restarts. This guard requires Telebaton
+to be connected; it does not disable OpenCode's recovery while Telebaton is offline.
+
+Claude turns are reported as interrupted because their SDK process stops with Telebaton. Graceful
 shutdown stops managed Codex process groups, including chat and summary sessions. After a crash,
 persisted Codex process groups remain pending while alive; `/stop` ends them before `/continue`
 resumes the saved thread. Recovered processes are signalled only when their recorded identity

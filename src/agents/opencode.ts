@@ -281,7 +281,7 @@ class OpencodeSession implements AgentSession {
         this.id = id;
         this.tempDir = opts.tempDir;
         this.work = new OpencodeWork(oc.api.bind(oc), id, opts.cwd, opts.pendingWorkState,
-            (state) => opts.savePendingWork?.(id, state));
+            opts.savePendingWork ? (state) => opts.savePendingWork!(id, state) : undefined);
     }
 
     async send(text: string): Promise<TurnResult> {

@@ -64,7 +64,7 @@ const help = `/next [agent] [id] - start the next PLAN item (or a given one)
 /swap <agent1> <agent2> - exchange two uniquely assigned role defaults
 /agent <alias> - hand off the current task's focused role; /continue to resume
 /status - current task, step, sessions, last gate
-/stop [chat|plan|maintenance] - interrupt the running agent or an explicit session
+/stop [implement|feedback|review|chat|plan|maintenance] - interrupt the running agent or an explicit session
 /abort [task|maintenance] - discard the active session/queue and undo implementation task changes
 /log [path] - list session logs, or attach a saved log/report
 /diff [hash] - request the current task diff, or a single commit patch
@@ -86,6 +86,7 @@ export class Telebaton {
     private live = new Map<SessionRole, AgentSession>();
     private busy: Busy = null;
     private stoppingWork = 0;
+    private stoppingPaused = new Set<string>();
     private chatBusy = false;
     // A planning turn while the task runs is read-only and takes no part in `busy`.
     private planBusy = false;
@@ -158,6 +159,12 @@ export class Telebaton {
         for (const adapter of Object.values(this.adapters)) {
             adapter.onUnsolicited = (id, ev) => this.detach(this.unsolicited(id, ev));
         }
+        // Set the guard before connecting the event stream: OpenCode can resume
+        // interrupted sessions as soon as its service starts.
+        for (const ref of Object.values(this.state.sessions)) {
+            if (this.project.agents.get(ref.agent)?.harness === 'opencode') ref.resumeRequired = true;
+        }
+        this.store.save();
         for (const role of Object.keys(this.state.sessions) as SessionRole[]) {
             try {
                 this.session(role);
@@ -312,6 +319,7 @@ export class Telebaton {
     private asker(role: SessionRole): Asker {
         return {
             permission: async (title, detail, patterns = []) => {
+                if (this.state.sessions[role]?.resumeRequired || this.shuttingDown) return 'reject';
                 const broad = patterns.length ? `always: ${patterns.join(', ')}` : undefined;
                 const exact = patterns.length ? 'always: this exact command' : 'allow always';
                 const choices = ['allow once', exact, ...(broad ? [broad] : []), 'deny'];
@@ -326,6 +334,7 @@ export class Telebaton {
                 return a === broad ? 'pattern' : 'reject';
             },
             question: async (q: Question) => {
+                if (this.state.sessions[role]?.resumeRequired || this.shuttingDown) return '';
                 const lines = [`${this.prefix(role)} ${q.title}`];
                 if (q.detail) {
                     lines.push('', q.detail);
@@ -1060,6 +1069,8 @@ export class Telebaton {
         }
         if (target === 'chat') {
             if (!this.state.sessions.chat) { await this.notifications.send('no chat session'); return; }
+            if (this.chatBusy) throw new Error('the chat is answering; wait for it or /stop chat');
+            await this.releasePausedSession('chat');
             await this.chatTurn(this.project.prompts.continue + (notes ? `\n\n${notes}` : ''));
             return;
         }
@@ -1350,6 +1361,7 @@ export class Telebaton {
     }
 
     private async chatTurn(text: string) {
+        this.requireResumedSession('chat');
         if (this.chatBusy) {
             throw new Error('the chat is answering; wait for it or /stop');
         }
@@ -1401,12 +1413,17 @@ export class Telebaton {
         if (handoff) text = `${handoff}\n\nNext instruction:\n${text}`;
         if (role !== 'feedback') text += `\n\nCommit message handling:\n${commitGuidance}`;
         if (role === 'plan') {
+            if (this.planBusy) throw new Error('the planning session is answering; wait for it or /stop plan');
+            if (resumeQueue) await this.releasePausedSession(role);
+            this.requireResumedSession(role);
             await this.planTurn(text, doing, quote);
             return;
         }
         this.claim(role);
         this.flowing++;
         try {
+            if (resumeQueue) await this.releasePausedSession(role);
+            this.requireResumedSession(role);
             const queue = this.state.taskQueue;
             if (resumeQueue && queue?.paused && queue.current === this.state.task?.id && this.taskInProgress()) {
                 queue.paused = false;
@@ -1447,6 +1464,7 @@ export class Telebaton {
                 await this.afterTurn(role, r, settled.from, gateAttempt);
             }
         } finally {
+            if (this.busy === role) this.busy = null;
             this.flowing--;
         }
     }
@@ -1524,6 +1542,7 @@ export class Telebaton {
             await this.finishAgentSwap(role);
             return;
         }
+        if (this.state.sessions[role]?.resumeRequired && !this.state.sessions[role]?.skipRequested) return;
         if (role === 'feedback') {
             if (this.state.workConflict) {
                 await this.notifications.send(`${this.state.workConflict}; feedback is stale. Wait for pending work, then /gate.`);
@@ -1628,7 +1647,8 @@ export class Telebaton {
                 gateAttempt: ref.turn?.gateAttempt ?? 0, readOnly: false, detail };
             this.store.save();
         }
-        const knownPending = (roles as Role[]).filter((role) => role !== 'plan' && this.state.sessions[role]?.workWait);
+        const knownPending = (roles as Role[]).filter((role) => role !== 'plan' &&
+            this.state.sessions[role]?.workWait && !this.state.sessions[role]?.resumeRequired);
         if (knownPending.length > 1) {
             this.state.workConflict = `Recovered overlapping work: ${knownPending.join(', ')}`;
             this.state.focus = this.state.sessions.implement ? 'implement' : knownPending[0];
@@ -1639,7 +1659,7 @@ export class Telebaton {
     private async recoverTurns() {
         for (const role of roles as Role[]) {
             const ref = this.state.sessions[role];
-            if (!ref?.turn) {
+            if (!ref?.turn || ref.resumeRequired) {
                 continue;
             }
             const { since, doing } = ref.turn;
@@ -1701,7 +1721,7 @@ export class Telebaton {
             this.store.save();
         }
         if (this.state.sessions[role]?.swapRequested) return { waiting: false };
-        if (r.outcome !== 'succeeded') {
+        if (r.outcome !== 'succeeded' || this.state.sessions[role]?.resumeRequired) {
             return { waiting: false };
         }
         if (readOnly) {
@@ -1756,6 +1776,14 @@ export class Telebaton {
                 });
                 await session.interrupt();
                 await this.notifications.send(`${this.state.workConflict}; stopped it. /gate to verify the current tree before advancing.`);
+            }
+            return;
+        }
+        if (this.state.sessions[found]?.resumeRequired) {
+            if (ev.phase === 'ended' && found !== 'chat') this.markTurn(found, undefined);
+            if (ev.phase === 'started' && !this.stoppingPaused.has(sessionId)) {
+                await this.interruptPausedSession(found);
+                await this.notifications.send(`${this.prefix(found)} automatic resume stopped; /continue ${found} to resume`, found);
             }
             return;
         }
@@ -1823,7 +1851,10 @@ export class Telebaton {
         try {
             const session = this.session(role);
             const st = await session.turnState(wait.since);
-            if (st.running) return;
+            if (st.running) {
+                if (this.state.sessions[role]?.resumeRequired) await this.interruptPausedSession(role);
+                return;
+            }
             await this.notifyTurnFailure(role, { outcome: st.outcome,
                 error: st.error ?? (wait.result.outcome === st.outcome ? wait.result.error : undefined) });
             const allWork = await session.pendingWork();
@@ -1831,6 +1862,9 @@ export class Telebaton {
                 ? allWork.filter((w) => w.kind !== 'subagent' || !w.terminal) : allWork;
             if (this.stoppingWork) return;
             if (work.length) {
+                if (this.state.sessions[role]?.resumeRequired && work.some((w) => w.kind !== 'inbox' && !w.terminal)) {
+                    await this.interruptPausedSession(role);
+                }
                 const detail = work.map((w) => `${w.kind}: ${w.description.split('\n')[0].slice(0, 160)}`).join('\n');
                 if (wait.detail !== detail) {
                     wait.detail = detail;
@@ -2152,41 +2186,37 @@ export class Telebaton {
     }
 
     private async stop(args = '') {
-        if (args && !['plan', 'chat', 'maintenance'].includes(args)) throw new Error('usage: /stop [chat|plan|maintenance]');
+        if (args && ![...roles, 'chat', 'maintenance'].includes(args)) {
+            throw new Error('usage: /stop [implement|feedback|review|chat|plan|maintenance]');
+        }
         if (args === 'maintenance' || (!args && (this.busy === '/maintenance' ||
             (!this.busy && !this.waitingRole() && (this.maintenance.pending || (!this.chatBusy && !this.planBusy && this.maintenance.hasQueue)))))) {
             await this.maintenance.stop();
             return;
         }
-        if (!args && this.state.taskQueue) {
+        if ((!args || ['implement', 'feedback', 'review'].includes(args)) && this.state.taskQueue) {
             this.state.taskQueue.paused = true;
             this.store.save();
             await this.notifications.send('task queue paused; /continue resumes the current task and queue, /next resumes after completion, /next cancel clears future tasks');
         }
-        if (args === 'chat') {
-            if (this.chatBusy) {
-                await this.interruptSession('chat');
-                await this.notifications.send(`interrupt sent to ${this.prefix('chat')}`);
+        if (args) {
+            const role = args as SessionRole;
+            if (!this.state.sessions[role]) {
+                await this.notifications.send(`no ${role} session`);
+                return;
             }
-            else await this.notifications.send('chat is not running');
-            return;
-        }
-        if (args === 'plan') {
-            if (this.planBusy || this.state.sessions.plan?.workWait) {
-                await this.interruptSession('plan');
-                await this.notifications.send(`interrupt sent to ${this.prefix('plan')}`);
-            }
-            else await this.notifications.send('plan is not running');
+            await this.interruptPausedSession(role);
+            await this.notifications.send(`interrupt sent to ${this.prefix(role)}; /continue ${role} to resume`);
             return;
         }
         const busy = this.busy ?? this.waitingRole();
         if (this.chatBusy && !busy) {
-            await this.interruptSession('chat');
+            await this.interruptPausedSession('chat');
             await this.notifications.send(`interrupt sent to ${this.prefix('chat')}`);
             return;
         }
         if (this.planBusy && (!busy || busy === 'plan')) {
-            await this.interruptSession('plan');
+            await this.interruptPausedSession('plan');
             await this.notifications.send(`interrupt sent to ${this.prefix('plan')}`);
             return;
         }
@@ -2195,8 +2225,56 @@ export class Telebaton {
             return;
         }
         const role = busy as Role;
-        await this.interruptSession(role);
+        await this.interruptPausedSession(role);
         await this.notifications.send(`interrupt sent to ${this.prefix(role)}`);
+    }
+
+    private requireResumedSession(role: SessionRole) {
+        if (this.state.sessions[role]?.resumeRequired) {
+            throw new Error(`${role} is paused; /continue ${role} to resume`);
+        }
+    }
+
+    private async interruptPausedSession(role: SessionRole) {
+        const ref = this.state.sessions[role]!;
+        ref.resumeRequired = true;
+        if (role !== 'chat') {
+            ref.workWait ??= { since: ref.turn?.since ?? 0, result: { outcome: 'interrupted', text: '' },
+                readOnly: false, gateAttempt: ref.turn?.gateAttempt ?? 0, detail: 'stopping paused session work' };
+            ref.workWait.result.outcome = 'interrupted';
+        }
+        this.store.save();
+        if (this.stoppingPaused.has(ref.id)) return;
+        this.stoppingPaused.add(ref.id);
+        try { await this.interruptSession(role); }
+        finally {
+            this.stoppingPaused.delete(ref.id);
+            if (role !== 'chat') this.watchWork();
+        }
+    }
+
+    private async releasePausedSession(role: SessionRole) {
+        // Continuing a task also authorizes its existing repair/checker sessions.
+        // Planning and chat remain independent of that task's automatic flow.
+        const participants: SessionRole[] = ['implement', 'feedback', 'review'].includes(role)
+            ? ['implement', 'feedback', 'review'] : [role];
+        const paused = participants.filter((r) => this.state.sessions[r]?.resumeRequired);
+        if (!paused.length) return;
+        if (this.recoveringWork || this.stoppingWork) throw new Error('session work is still stopping; try /continue again after /status');
+        // Interrupt once more before granting permission, including any queued
+        // automatic wakeup that arrived after the previous stop.
+        for (const participant of paused) {
+            await this.interruptPausedSession(participant);
+            const work = (await this.session(participant).pendingWork()).filter((w) => w.kind !== 'subagent' || !w.terminal);
+            if (work.length) throw new Error(`${participant} still has pending work; /status or /stop ${participant}`);
+        }
+        for (const participant of paused) {
+            const ref = this.state.sessions[participant]!;
+            ref.resumeRequired = undefined;
+            ref.workWait = undefined;
+            ref.turn = undefined;
+        }
+        this.store.save();
     }
 
     private taskAbortSessions() {
@@ -2613,7 +2691,7 @@ export class Telebaton {
                 .map((skip) => `skipped feedback: round ${skip.round}, ${escapeHtml(skip.agent)} (${skip.at})`) ?? []),
         ];
         for (const [role, ref] of Object.entries(s.sessions)) {
-            lines.push(`${role}: ${this.agent(ref.agent).tag} ${ref.id}${ref.workWait ? `\n  pending: ${escapeHtml(ref.workWait.detail)}` : ''}${ref.logFile ? `\n  log ${code(ref.logFile)}` : ''}`);
+            lines.push(`${role}: ${this.agent(ref.agent).tag} ${ref.id}${ref.resumeRequired ? `\n  paused; /continue ${role} to resume` : ''}${ref.workWait ? `\n  pending: ${escapeHtml(ref.workWait.detail)}` : ''}${ref.logFile ? `\n  log ${code(ref.logFile)}` : ''}`);
         }
         for (const c of this.project.commands) {
             const job = this.jobs.get(c.name);
@@ -2631,6 +2709,13 @@ export class Telebaton {
     async announce() {
         this.recoveringWork = true;
         try {
+            // Stop recovered OpenCode work before Telegram delivery or workflow
+            // recovery can delay us. The guard remains set if interruption fails.
+            for (const role of Object.keys(this.state.sessions) as SessionRole[]) {
+                if (!this.state.sessions[role]?.resumeRequired) continue;
+                try { await this.interruptPausedSession(role); }
+                catch (e) { console.error(`stop recovered ${role}:`, describeError(e)); }
+            }
             const reaped = await this.jobs.reapStale();
             if (reaped.length) {
                 await this.notifications.send(`stopped leftover ${reaped.map((n) => `/${n}`).join(', ')} from a previous run`);
@@ -2653,6 +2738,9 @@ export class Telebaton {
             }
             commands.set('help', 'commands');
             await this.notifications.takeOver(text, [...commands].map(([command, description]) => ({ command, description })));
+            for (const [role, ref] of Object.entries(s.sessions)) {
+                if (ref.resumeRequired) await this.notifications.send(`${this.prefix(role as SessionRole)} paused after restart; /continue ${role} to resume`, role as SessionRole);
+            }
             if (s.taskQueue) await this.notifications.send('saved task queue paused after restart; /continue resumes the current task and queue, or /next after completion');
             if (s.gateContinuation) {
                 await this.notifications.send('saved successful gate has pending workflow steps; /recover to resume without rerunning the gate');

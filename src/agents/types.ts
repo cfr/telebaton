@@ -43,6 +43,8 @@ export interface PendingWorkState {
         syntheticCursor?: string;
         children: { id: string; toolId: string; description: string; launchedAt: number; returnedAt?: number }[];
         notifications: Record<string, { id: string; created: number }>;
+        // Archived before removing cancelled shell notices from OpenCode's inbox.
+        cancelledShellNotices?: Record<string, { shellID: string; text: string }>;
         failure?: { messageId: string; message: string; type?: string; status?: number };
         failedAt?: number;
         failureDeliveries?: Record<string, { idle: number; messageId: string; failureMessageId?: string }>;

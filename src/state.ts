@@ -31,6 +31,8 @@ export interface SessionRef {
     pendingWorkState?: PendingWorkState;
     skipRequested?: boolean;
     failureNotice?: string;
+    // Recovered OpenCode sessions and explicitly stopped sessions need /continue.
+    resumeRequired?: boolean;
     swapRequested?: string;
     originalAgent?: string;
     overrideRound?: number;

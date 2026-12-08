@@ -15,6 +15,11 @@ interface Message {
         state?: { status: string; input?: { description?: string }; metadata?: { sessionID?: string; status?: string } } }[];
 }
 interface Page { data: Message[]; cursor: { next?: string | null } }
+interface InboxItem {
+    id?: string;
+    type?: string;
+    payload?: { text?: string; metadata?: { source?: string; state?: string; shellID?: string } };
+}
 export type WorkApi = <T>(method: string, path: string) => Promise<T>;
 interface PreparedPrompt {
     text: string;
@@ -28,14 +33,16 @@ export class OpencodeWork {
     private cwd: string;
     private state: PendingWorkState;
     private save: (state: PendingWorkState) => void;
+    private canArchiveCancelledNotices: boolean;
     private checking?: Promise<PendingWork[]>;
 
-    constructor(api: WorkApi, id: string, cwd: string, state: PendingWorkState | undefined, save: (state: PendingWorkState) => void) {
+    constructor(api: WorkApi, id: string, cwd: string, state: PendingWorkState | undefined, save?: (state: PendingWorkState) => void) {
         this.api = api;
         this.id = id;
         this.cwd = cwd;
         this.state = state ?? { sessions: {} };
-        this.save = save;
+        this.save = save ?? (() => {});
+        this.canArchiveCancelledNotices = save !== undefined;
     }
 
     pending(): Promise<PendingWork[]> {
@@ -60,6 +67,13 @@ export class OpencodeWork {
                 'Briefly report how you handled these failures. Telebaton will acknowledge them only ' +
                 'after this parent turn finishes successfully; running work still blocks advancement.';
         }
+        const cancelled = Object.entries(this.state.sessions).flatMap(([id, scope]) =>
+            Object.values(scope.cancelledShellNotices ?? {}).map((notice) => `- ${notice.shellID} (session ${id})`));
+        if (cancelled.length) {
+            text += '\n\nShell jobs cancelled during interruption (not successful validation):\n' + cancelled.join('\n') +
+                '\nDo not automatically repeat these workloads. Follow the current user instructions, use existing evidence, ' +
+                'and explain any unfinished validation. Retry a cancelled workload only when explicitly requested.';
+        }
         return { text, failures };
     }
 
@@ -79,9 +93,50 @@ export class OpencodeWork {
         await this.api('POST', path);
         try {
             await this.stopShells();
+            await this.retireCancelledShellNotices();
         } finally {
             // Job completion can wake the parent while cleanup is in progress.
             await this.api('POST', path);
+        }
+    }
+
+    private async retireCancelledShellNotices(): Promise<void> {
+        // Cancelling a job leaves a steering notification queued after interruption.
+        // Preserve that evidence locally, then remove only cancelled shell notices;
+        // user input, child-agent results and unknown inbox items remain barriers.
+        if (!this.canArchiveCancelledNotices) return;
+        const shells = await this.api<{ data: { id: string; status: string }[] }>(
+            'GET', `/api/shell?${new URLSearchParams({ 'location[directory]': this.cwd })}`,
+        );
+        if (!Array.isArray(shells.data)) throw new Error('opencode returned invalid shell status');
+        for (const [id, scope] of Object.entries(this.state.sessions)) {
+            const path = `/api/session/${encodeURIComponent(id)}`;
+            const [before, inbox] = await Promise.all([
+                this.api<{ data: SessionInfo }>('GET', path),
+                this.api<{ data: InboxItem[] }>('GET', `${path}/inbox`),
+            ]);
+            if (!before.data?.time || !Array.isArray(inbox.data)) throw new Error('opencode returned invalid inbox status');
+            const notices = inbox.data.filter((item) => item?.type === 'synthetic' && typeof item.id === 'string' &&
+                item.payload?.metadata?.source === 'shell' && item.payload.metadata.state === 'cancelled' &&
+                typeof item.payload.metadata.shellID === 'string' && typeof item.payload.text === 'string' &&
+                !shells.data.some((shell) => shell.id === item.payload!.metadata!.shellID &&
+                    !['completed', 'cancelled', 'failed', 'exited'].includes(shell.status)));
+            if (!notices.length) continue;
+            const [after, active] = await Promise.all([
+                this.api<{ data: SessionInfo }>('GET', path),
+                this.api<{ data: Record<string, unknown> }>('GET', '/api/session/active'),
+            ]);
+            if (!after.data?.time || !active.data || typeof active.data !== 'object') throw new Error('opencode returned invalid final inbox status');
+            if (active.data[id] || after.data.time.idle === undefined || after.data.time.idle < after.data.time.updated ||
+                after.data.time.updated !== before.data.time.updated || after.data.time.idle !== before.data.time.idle) continue;
+            for (const notice of notices) {
+                const payload = notice.payload!;
+                scope.cancelledShellNotices ??= {};
+                scope.cancelledShellNotices[notice.id!] = { shellID: payload.metadata!.shellID!, text: payload.text! };
+                // Save before deleting; a failed write or API request retains the barrier.
+                this.save(this.state);
+                await this.api('DELETE', `${path}/inbox/${encodeURIComponent(notice.id!)}`);
+            }
         }
     }
 
@@ -126,6 +181,7 @@ export class OpencodeWork {
         const beforeState = JSON.stringify(this.state);
         const pending: PendingWork[] = [];
         const observed = new Map<string, SessionInfo>();
+        const observedInboxes = new Map<string, string>();
         const latestAssistants = new Map<string, Message>();
         const initial = await this.api<{ data: Record<string, unknown> }>('GET', '/api/session/active');
         if (!initial.data || typeof initial.data !== 'object') throw new Error('opencode returned invalid active sessions');
@@ -144,6 +200,7 @@ export class OpencodeWork {
             ]);
             if (!info.data?.time || !Array.isArray(inbox.data)) throw new Error('opencode returned invalid session work status');
             observed.set(id, info.data);
+            observedInboxes.set(id, JSON.stringify(inbox.data));
             if (assistants[0]) latestAssistants.set(id, assistants[0]);
             scope.failedAt = info.data.outcome === 'failed' && info.data.time.idle !== undefined &&
                 info.data.time.idle >= info.data.time.updated && !initial.data[id] ? info.data.time.idle : undefined;
@@ -242,7 +299,7 @@ export class OpencodeWork {
                     this.api<{ data: SessionInfo }>('GET', path), this.api<{ data: unknown[] }>('GET', `${path}/inbox`),
                 ]);
                 if (!after.data?.time || !Array.isArray(inbox.data)) throw new Error('opencode returned invalid final work status');
-                if (active.data[id] || inbox.data.length || after.data.time.updated !== before.time.updated ||
+                if (active.data[id] || JSON.stringify(inbox.data) !== observedInboxes.get(id) || after.data.time.updated !== before.time.updated ||
                     after.data.time.idle !== before.time.idle) {
                     pending.push({ kind: 'session', id, description: `session ${id} changed during the work check` });
                 }
