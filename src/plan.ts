@@ -5,9 +5,11 @@ export interface PlanItem {
 }
 
 export function taskRange(items: PlanItem[], range: string): PlanItem[] {
-    const match = /^(\d{1,4})(?:-|\.{2,3})(\d{1,4})$/.exec(range);
-    if (!match) throw new Error('use /next [agent] 311-313, 0311..0313 or 0311...0313 for an inclusive task range');
-    const first = Number(match[1]), last = Number(match[2]);
+    const match = /^(\d{1,4})?(?:-|\.{2,3})(\d{1,4})$/.exec(range);
+    if (!match) throw new Error('use /next [agent] 311..313 for an inclusive task range, or ..313 to start at the first Next item');
+    const start = match[1] ?? items[0]?.number;
+    if (start === undefined) throw new Error('PLAN.md "Next" is empty');
+    const first = Number(start), last = Number(match[2]);
     if (first > last) throw new Error('task range must be ascending');
     const selected: PlanItem[] = [];
     for (let n = first; n <= last; n++) {

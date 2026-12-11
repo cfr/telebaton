@@ -124,8 +124,9 @@ The normal loop is:
    With automatic review disabled, the task finishes after feedback repairs have passed verification;
    `/review <agent>` still starts a manual review, for example `/review sol`.
 
-`/next 0272..0280` runs an inclusive task range after one confirmation. Ranges also accept
-`/next 272-280` and `/next 0272...0280`, with optional leading zeroes on either endpoint.
+`/next 272..280` runs an inclusive task range after one confirmation, with optional leading zeroes
+on either endpoint. Omit the start with `/next ..457` to begin at the first item under "Next"
+and include every task through `0457`. An optional agent works here too: `/next dsf ..457`.
 Every number must appear exactly once under `PLAN.md` "Next". Tasks run in numeric order, each completing its gate and
 configured feedback/review flow before the next starts. `/next dsf 0272..0280` uses that implementer
 for the whole range; otherwise each task uses the current default. Task text is reread before
@@ -566,9 +567,11 @@ including their owned shell jobs. OpenCode can automatically wake a session afte
 or a background result; Telebaton interrupts those wakeups until `/continue` authorizes work again.
 `/status` shows which sessions require continuation. Continuing a task releases its existing
 implementation, feedback and review sessions together, after checking that owned jobs have stopped;
-planning and chat require their own continuation. `/stop feedback` (or another explicit role)
-also keeps that session paused across later wakeups and restarts. This guard requires Telebaton
-to be connected; it does not disable OpenCode's recovery while Telebaton is offline.
+planning and chat require their own continuation. Completed tasks are shown as complete without
+a continuation prompt, while their saved sessions remain guarded against automatic wakeups.
+`/stop feedback` (or another explicit role) also keeps that session paused across later wakeups
+and restarts. This guard requires Telebaton to be connected; it does not disable OpenCode's
+recovery while Telebaton is offline.
 
 Claude turns are reported as interrupted because their SDK process stops with Telebaton. Graceful
 shutdown stops managed Codex process groups, including chat and summary sessions. After a crash,

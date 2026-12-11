@@ -313,11 +313,39 @@ test('range validation and cancellation do not replace task state or start agent
     try {
         await assert.rejects(f.h.nextTask('0171..0174'), /0174.*found 0/);
         await assert.rejects(f.h.nextTask('0173..0171'), /ascending/);
+        for (const prefix of ['..', '...', '-']) {
+            await assert.rejects(f.commands.get('next')!(prefix + '174'), /0174.*found 0/);
+            await assert.rejects(f.commands.get('next')!(prefix + '170'), /ascending/);
+        }
+        for (const args of ['..', '....173', '..100173', '-', '-x', '-100173']) {
+            await assert.rejects(f.commands.get('next')!(args), /inclusive task range/);
+        }
         f.chat.ask = async () => 'cancel';
         await f.h.nextTask('0171..0173');
         assert.equal(f.store.state.task?.id, '0170-task');
         assert.equal(f.store.state.taskQueue, undefined);
         assert.equal(f.prompts.length, 0);
+    } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test('a range with an omitted start runs from the first Next task through its endpoint', async () => {
+    const f = setup([], { review: '', feedback: [] });
+    queuedPlan(f);
+    let confirmations = 0;
+    f.chat.ask = async (text) => {
+        confirmations++;
+        assert.match(text, /Run 2 tasks \(-0172\)/);
+        assert.match(text, /0171-first.*0172-second/s);
+        return 'start';
+    };
+    try {
+        await f.commands.get('next')!('-0172');
+        assert.equal(confirmations, 1);
+        assert.deepEqual(f.prompts.map((p) => /^please do (\S+)/.exec(p.text)?.[1]), ['0171-first', '0172-second']);
+        assert.equal(f.store.state.task?.id, '0172-second');
+        assert.equal(f.store.state.taskComplete, true);
+        assert.equal(f.store.state.taskQueue, undefined);
+        assert.equal(readFileSync(join(f.project, 'gate-count'), 'utf8'), 'passed\npassed\n');
     } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
@@ -327,14 +355,16 @@ test('range aliases reach confirmation through the next command with an optional
     const confirmations: string[] = [];
     f.chat.ask = async (text) => { confirmations.push(text); return 'cancel'; };
     try {
-        for (const args of ['171-173', '0171...0173', 'sol 171-173', '171...173 sol']) {
-            await f.commands.get('next')!(args);
-            assert.match(confirmations.at(-1)!, /Run 3 tasks/);
-            assert.match(confirmations.at(-1)!, /0173-third: third task/);
+        const selectors = ['171-173', '0171...0173', '..173', '...0173', '-0173'];
+        for (const selector of selectors) {
+            for (const args of [selector, `sol ${selector}`, `${selector} sol`]) {
+                await f.commands.get('next')!(args);
+                assert.match(confirmations.at(-1)!, /Run 3 tasks/);
+                assert.match(confirmations.at(-1)!, /0173-third: third task/);
+                if (args !== selector) assert.match(confirmations.at(-1)!, /with sol/);
+            }
         }
-        assert.equal(confirmations.length, 4);
-        assert.match(confirmations[2], /with sol/);
-        assert.match(confirmations[3], /with sol/);
+        assert.equal(confirmations.length, selectors.length * 3);
         assert.equal(f.store.state.taskQueue, undefined);
         assert.equal(f.prompts.length, 0);
     } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
@@ -1234,6 +1264,56 @@ test('startup discovers child work even when the previous bridge never recorded 
     } finally { await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
+test('restart does not report a finished OpenCode turn as interrupted', async () => {
+    const f = setup([], { review: '', feedback: [] });
+    const impl = f.h.live.get('implement')!;
+    const config = join(f.project, 'telebaton.toml');
+    writeFileSync(config, readFileSync(config, 'utf8')
+        .replace('[agents.kimi]\nharness="codex"', '[agents.kimi]\nharness="opencode"').replace('model="test-kimi"', 'model="test/kimi"'));
+    f.store.state.taskComplete = true;
+    const gate = { ok: true, sha: f.git('rev-parse', 'HEAD'), at: new Date().toISOString() };
+    f.store.state.lastGate = gate;
+    f.store.save();
+    let stops = 0;
+    impl.interrupt = async () => { stops++; };
+    const greetings: string[] = [];
+    const statuses: string[] = [];
+    f.chat.takeOver = async (text) => { greetings.push(text); };
+    f.chat.sendHtml = async (text) => { statuses.push(text); };
+    const resume = mock.method(OpencodeAdapter.prototype, 'resume', () => impl);
+    let restored: Harness | undefined;
+    try {
+        const store = new Store(f.local.stateFile);
+        restored = new Telebaton(f.local, store, f.chat) as unknown as Harness;
+        resume.mock.restore();
+        restored.adapters = { codex: f.adapter, opencode: f.adapter, claude: f.adapter };
+        await restored.announce();
+        assert.equal(stops, 1);
+        assert.equal(store.state.taskComplete, true);
+        assert.deepEqual(store.state.lastGate, gate);
+        assert.equal(store.state.sessions.implement?.resumeRequired, true);
+        assert.equal(store.state.sessions.implement?.failureNotice, undefined);
+        assert.equal(store.state.sessions.implement?.workWait, undefined);
+        assert.equal(f.sent.some((s) => s.includes('turn interrupted')), false);
+        assert.equal(f.sent.some((s) => s.includes('paused after restart')), false);
+        assert.match(greetings[0], /task 0170-task \(complete\)/);
+        await f.commands.get('status')!('');
+        assert.match(statuses.at(-1)!, /task: 0170-task \(complete\)/);
+        assert.doesNotMatch(statuses.at(-1)!, /paused; \/continue implement/);
+        assert.equal(f.prompts.length, 0);
+        assert.equal(existsSync(join(f.project, 'gate-count')), false);
+
+        // An automatic wakeup after the completed task is still interrupted.
+        await restored.unsolicited(impl.id, { phase: 'started' });
+        assert.equal(stops, 2);
+        assert.equal(store.state.sessions.implement?.resumeRequired, true);
+        assert.equal(f.prompts.length, 0);
+    } finally {
+        resume.mock.restore();
+        await restored?.shutdown(); await f.h.shutdown(); rmSync(f.dir, { recursive: true, force: true });
+    }
+});
+
 test('restart stops recovered OpenCode feedback and rejects automatic wakeups until explicit continuation', async () => {
     const f = setup([], { review: '', feedback: ['glm'] });
     const agent: AgentConfig = { name: 'glm', model: 'test/glm', tag: 'glm', harness: 'opencode' };
@@ -1283,6 +1363,7 @@ test('restart stops recovered OpenCode feedback and rejects automatic wakeups un
         assert.equal(store.state.sessions.feedback?.verificationPending, true);
         assert.deepEqual(store.state.sessions.feedback?.findingIds, ['0170-F01']);
         assert.equal(store.state.taskQueue?.paused, true);
+        assert.ok(f.sent.some((s) => s.includes('[glm 0170] paused after restart; /continue feedback')));
 
         const previousStops = stops;
         running = true;

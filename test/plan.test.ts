@@ -45,6 +45,22 @@ test('task ranges are inclusive, ascending and require unique planned numbers', 
     }
 });
 
+test('omitting the range start uses the first Next item and validates every number through the endpoint', () => {
+    const items = parseNext(plan);
+    for (const range of ['..49', '..0049', '...49', '...0049', '-49', '-0049']) {
+        assert.deepEqual(taskRange(items, range).map((item) => item.number), ['0048', '0049'], range);
+    }
+    assert.deepEqual(taskRange(items, '..48'), [items[0]]);
+    assert.deepEqual(taskRange([...items].reverse(), '..49'), [items[1]]);
+    assert.throws(() => taskRange([], '..49'), /Next.*empty/);
+    assert.throws(() => taskRange(items, '..47'), /ascending/);
+    assert.throws(() => taskRange(items, '..50'), /0050.*found 0/);
+    assert.throws(() => taskRange([...items, items[1]], '..49'), /0049.*found 2/);
+    for (const range of ['..', '..x', '....49', '..10049', '..49x', '-', '-x', '-10049', '-49x']) {
+        assert.throws(() => taskRange(items, range), /inclusive task range/);
+    }
+});
+
 test('queued task errors explain renumbering, removal, duplicate IDs and recovery', () => {
     const items = parseNext(plan);
     assert.equal(queuedTask(items, '0048-parser'), items[0]);

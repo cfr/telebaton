@@ -40,7 +40,7 @@ type Busy = Role | 'gate' | `/${string}` | null;
 const roles: readonly string[] = ['implement', 'feedback', 'review', 'plan'];
 
 const help = `/next [agent] [id] - start the next PLAN item (or a given one)
-/next [agent] 311-313 (or 0311..0313, 0311...0313) - run an inclusive task range; /next resumes, /next cancel clears the queue
+/next [agent] 311..313 - run an inclusive task range; ..313 starts at the first Next item; /next resumes, /next cancel clears the queue
 /review [agent] [id] - review the current task (or a task done outside Telebaton)
 /fix [notes] - reviewer applies fixes and commits
 /feedback [agent] - run a feedback check of the current task now (one more round)
@@ -530,7 +530,7 @@ export class Telebaton {
         let agent: string | undefined;
         let id: string | undefined;
         while (words.length) {
-            if (!id && /^(?:\d{4}|\d{1,4}(?:\.{2,3}|-)\d)/.test(words[0])) {
+            if (!id && /^(?:\d{4}|\d{1,4}(?:\.{2,3}|-)\d|\.{2,}|-)/.test(words[0])) {
                 id = words.shift();
             } else if (!agent && this.project.agents.has(words[0])) {
                 agent = words.shift();
@@ -563,7 +563,7 @@ export class Telebaton {
         const agent = this.agent(agentName);
         const plan = readFileSync(join(this.project.root, 'PLAN.md'), 'utf8');
         const items = parseNext(plan);
-        if (id && (id.includes('..') || /^\d{1,4}-\d+$/.test(id))) {
+        if (id && (id.includes('..') || id.startsWith('-') || /^\d{1,4}-\d+$/.test(id))) {
             if (this.taskInProgress()) throw new Error('finish the current task before starting a task range');
             const selected = taskRange(items, id);
             this.claim('implement');
@@ -2235,18 +2235,35 @@ export class Telebaton {
         }
     }
 
-    private async interruptPausedSession(role: SessionRole) {
+    private sessionNeedsContinuation(role: SessionRole): boolean {
+        const ref = this.state.sessions[role];
+        return !!ref?.resumeRequired && (role === 'chat' || role === 'plan' ||
+            !this.state.taskComplete || !!ref.turn || !!ref.workWait);
+    }
+
+    private async interruptPausedSession(role: SessionRole, recovering = false) {
         const ref = this.state.sessions[role]!;
         ref.resumeRequired = true;
-        if (role !== 'chat') {
-            ref.workWait ??= { since: ref.turn?.since ?? 0, result: { outcome: 'interrupted', text: '' },
-                readOnly: false, gateAttempt: ref.turn?.gateAttempt ?? 0, detail: 'stopping paused session work' };
-            ref.workWait.result.outcome = 'interrupted';
-        }
         this.store.save();
         if (this.stoppingPaused.has(ref.id)) return;
         this.stoppingPaused.add(ref.id);
-        try { await this.interruptSession(role); }
+        try {
+            // Idle recovered sessions still need the wakeup guard, but have no turn to cancel.
+            let idle = false;
+            if (recovering && !ref.turn && !ref.workWait) {
+                try {
+                    const session = this.session(role);
+                    idle = !(await session.turnState(0)).running && !(await session.pendingWork()).length;
+                } catch { /* Unknown work retains the interruption barrier. */ }
+            }
+            if (role !== 'chat' && !idle) {
+                ref.workWait ??= { since: ref.turn?.since ?? 0, result: { outcome: 'interrupted', text: '' },
+                    readOnly: false, gateAttempt: ref.turn?.gateAttempt ?? 0, detail: 'stopping paused session work' };
+                ref.workWait.result.outcome = 'interrupted';
+                this.store.save();
+            }
+            await this.interruptSession(role);
+        }
         finally {
             this.stoppingPaused.delete(ref.id);
             if (role !== 'chat') this.watchWork();
@@ -2676,7 +2693,7 @@ export class Telebaton {
         const s = this.state;
         const lines = [
             `project: ${code(this.project.root)}`,
-            `task: ${escapeHtml(s.task?.id ?? '-')}`,
+            `task: ${escapeHtml(s.task?.id ?? '-')}${s.task && s.taskComplete ? ' (complete)' : ''}`,
             `running: ${escapeHtml(this.runningTask() ?? 'nothing')}${this.planBusy ? ' (plan answering)' : ''}${this.chat.pendingQuestions() ? ` (${this.chat.pendingQuestions()} question(s) waiting)` : ''}`,
             `focus: ${s.focus ?? '-'}${this.chatBusy ? ' (chat answering)' : ''}`,
             `continue: ${this.continuationTarget() ?? '-'}`,
@@ -2691,7 +2708,7 @@ export class Telebaton {
                 .map((skip) => `skipped feedback: round ${skip.round}, ${escapeHtml(skip.agent)} (${skip.at})`) ?? []),
         ];
         for (const [role, ref] of Object.entries(s.sessions)) {
-            lines.push(`${role}: ${this.agent(ref.agent).tag} ${ref.id}${ref.resumeRequired ? `\n  paused; /continue ${role} to resume` : ''}${ref.workWait ? `\n  pending: ${escapeHtml(ref.workWait.detail)}` : ''}${ref.logFile ? `\n  log ${code(ref.logFile)}` : ''}`);
+            lines.push(`${role}: ${this.agent(ref.agent).tag} ${ref.id}${this.sessionNeedsContinuation(role as SessionRole) ? `\n  paused; /continue ${role} to resume` : ''}${ref.workWait ? `\n  pending: ${escapeHtml(ref.workWait.detail)}` : ''}${ref.logFile ? `\n  log ${code(ref.logFile)}` : ''}`);
         }
         for (const c of this.project.commands) {
             const job = this.jobs.get(c.name);
@@ -2713,7 +2730,7 @@ export class Telebaton {
             // recovery can delay us. The guard remains set if interruption fails.
             for (const role of Object.keys(this.state.sessions) as SessionRole[]) {
                 if (!this.state.sessions[role]?.resumeRequired) continue;
-                try { await this.interruptPausedSession(role); }
+                try { await this.interruptPausedSession(role, true); }
                 catch (e) { console.error(`stop recovered ${role}:`, describeError(e)); }
             }
             const reaped = await this.jobs.reapStale();
@@ -2728,7 +2745,7 @@ export class Telebaton {
                 s.taskQueue.paused = true;
                 this.store.save();
             }
-            const text = `Telebaton up: ${this.project.root}${s.task ? `, task ${s.task.id}` : ''}. /help`;
+            const text = `Telebaton up: ${this.project.root}${s.task ? `, task ${s.task.id}${s.taskComplete ? ' (complete)' : ''}` : ''}. /help`;
             const commands = new Map<string, string>();
             for (const line of this.help().split('\n')) {
                 const m = /^\/([a-z0-9_-]+)\b.*? - (.*)$/.exec(line);
@@ -2738,8 +2755,8 @@ export class Telebaton {
             }
             commands.set('help', 'commands');
             await this.notifications.takeOver(text, [...commands].map(([command, description]) => ({ command, description })));
-            for (const [role, ref] of Object.entries(s.sessions)) {
-                if (ref.resumeRequired) await this.notifications.send(`${this.prefix(role as SessionRole)} paused after restart; /continue ${role} to resume`, role as SessionRole);
+            for (const role of Object.keys(s.sessions) as SessionRole[]) {
+                if (this.sessionNeedsContinuation(role)) await this.notifications.send(`${this.prefix(role)} paused after restart; /continue ${role} to resume`, role);
             }
             if (s.taskQueue) await this.notifications.send('saved task queue paused after restart; /continue resumes the current task and queue, or /next after completion');
             if (s.gateContinuation) {
